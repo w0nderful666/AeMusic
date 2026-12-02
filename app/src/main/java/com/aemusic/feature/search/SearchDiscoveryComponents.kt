@@ -1,16 +1,30 @@
 package com.aemusic.feature.search
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -18,13 +32,13 @@ import androidx.compose.ui.unit.dp
 import com.aemusic.core.model.ArtworkRef
 import com.aemusic.core.model.Track
 import com.aemusic.design.component.AeArtwork
-import com.aemusic.design.component.AeSectionHeader
 import com.aemusic.design.component.AeSurface
 import com.aemusic.design.component.AeSurfaceRole
+import com.aemusic.design.haptic.AeHapticEvent
+import com.aemusic.design.haptic.LocalAeHaptics
 import com.aemusic.design.icon.AeIcons
 import com.aemusic.design.theme.AeSpacing
 import com.aemusic.feature.common.rememberLocalArtworkPainter
-import com.aemusic.feature.home.HomeDiscoveryUiState
 import com.aemusic.feature.settings.localized
 import com.aemusic.provider.netease.OnlinePlaylist
 import com.aemusic.provider.netease.OnlineToplist
@@ -35,50 +49,66 @@ fun DailyRecommendationCard(
     onPlayAll: () -> Unit,
 ) {
     val context = LocalContext.current
-    AeSurface(AeSurfaceRole.Raised, Modifier.fillMaxWidth()) {
+    val haptics = LocalAeHaptics.current
+    AeSurface(
+        role = AeSurfaceRole.Raised,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable {
+                haptics.perform(AeHapticEvent.LightClick)
+                onPlayAll()
+            },
+    ) {
         Row(
-            Modifier
-                .padding(AeSpacing.md)
-                .clickable { onPlayAll() },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(AeSpacing.md),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AeSpacing.md),
         ) {
             val firstArtwork = tracks.firstOrNull()?.artwork ?: ArtworkRef.Missing
             AeArtwork(
-                painter = rememberLocalArtworkPainter(context, firstArtwork),
-                contentDescription = "Daily Recommendation",
-                modifier = Modifier.size(88.dp).clip(RoundedCornerShape(12.dp)),
+                painter = rememberLocalArtworkPainter(context, firstArtwork, targetPx = 400),
+                contentDescription = null,
+                fallbackKey = "daily-recommendations",
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.size(76.dp),
             )
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Surface(
-                    shape = RoundedCornerShape(4.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                ) {
-                    Text(
-                        text = localized("DAILY 30", "每日专属"),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
                 Text(
-                    text = localized("Daily Recommendations", "今日推荐 30 首"),
+                    text = localized("Daily Recommendations", "每日推荐"),
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = localized("Tailored for your music taste", "每日根据听歌口味个性化生成"),
+                    text = localized(
+                        "${tracks.size} playable tracks picked for you",
+                        "今日可播 ${tracks.size} 首 · 随听随续",
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            IconButton(onClick = onPlayAll) {
+            FilledIconButton(
+                onClick = {
+                    haptics.perform(AeHapticEvent.ConfirmClick)
+                    onPlayAll()
+                },
+                shape = CircleShape,
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+                modifier = Modifier.size(48.dp),
+            ) {
                 Icon(
                     imageVector = AeIcons.Play,
-                    contentDescription = localized("Play All", "播放全部"),
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(28.dp),
+                    contentDescription = localized("Play daily recommendations", "播放每日推荐"),
+                    modifier = Modifier.size(20.dp),
                 )
             }
         }
@@ -90,61 +120,74 @@ fun PersonalFmCard(
     onPlayFm: () -> Unit,
     isLoading: Boolean = false,
 ) {
-    AeSurface(AeSurfaceRole.Raised, Modifier.fillMaxWidth()) {
+    val haptics = LocalAeHaptics.current
+    AeSurface(
+        role = AeSurfaceRole.Raised,
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = !isLoading) {
+                haptics.perform(AeHapticEvent.LightClick)
+                onPlayFm()
+            },
+    ) {
         Row(
-            Modifier
-                .padding(AeSpacing.md)
-                .clickable { if (!isLoading) onPlayFm() },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AeSpacing.md, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AeSpacing.md),
         ) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                modifier = Modifier.size(88.dp),
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(
+                        Brush.linearGradient(
+                            listOf(
+                                MaterialTheme.colorScheme.secondaryContainer,
+                                MaterialTheme.colorScheme.tertiaryContainer,
+                            ),
+                        ),
+                    ),
+                contentAlignment = Alignment.Center,
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = AeIcons.Music,
-                        contentDescription = "Personal FM",
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.size(40.dp),
-                    )
-                }
+                Icon(
+                    imageVector = AeIcons.Radio,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(24.dp),
+                )
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Surface(
-                    shape = RoundedCornerShape(4.dp),
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
-                ) {
-                    Text(
-                        text = localized("PERSONAL FM", "私人雷达"),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = localized("Personal FM", "私人漫游 FM"),
+                    text = localized("Personal FM", "私人 FM"),
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = localized("Infinite stream matched to your taste", "随心听，与喜欢的音乐不期而遇"),
+                    text = localized("Continuous radio tailored to your taste", "随心漫游电台"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             if (isLoading) {
-                CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
+                CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
             } else {
-                IconButton(onClick = onPlayFm) {
+                FilledTonalIconButton(
+                    onClick = {
+                        haptics.perform(AeHapticEvent.ConfirmClick)
+                        onPlayFm()
+                    },
+                    modifier = Modifier.size(48.dp),
+                ) {
                     Icon(
                         imageVector = AeIcons.Play,
-                        contentDescription = localized("Start FM", "开始电台"),
+                        contentDescription = localized("Start Personal FM", "开启私人 FM"),
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(28.dp),
                     )
                 }
             }
@@ -152,102 +195,125 @@ fun PersonalFmCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ToplistCard(
     toplist: OnlineToplist,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    customTitle: String? = null,
+    customCover: ArtworkRef? = null,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val haptics = LocalAeHaptics.current
+    val displayTitle = customTitle?.takeIf(String::isNotBlank) ?: toplist.name
+    val cover = customCover ?: (toplist.coverUrl.takeIf(String::isNotBlank)?.let(ArtworkRef::Reference) ?: ArtworkRef.Missing)
     Column(
-        modifier = Modifier
-            .width(130.dp)
-            .clickable { onClick() },
-        verticalArrangement = Arrangement.spacedBy(AeSpacing.xs),
-    ) {
-        Box {
-            AeArtwork(
-                painter = rememberLocalArtworkPainter(context, ArtworkRef.Reference(toplist.coverUrl)),
-                contentDescription = toplist.name,
-                modifier = Modifier
-                    .size(130.dp)
-                    .clip(RoundedCornerShape(12.dp)),
+        modifier = modifier
+            .clip(MaterialTheme.shapes.medium)
+            .combinedClickable(
+                onClick = {
+                    haptics.perform(AeHapticEvent.LightClick)
+                    onClick()
+                },
+                onLongClick = onLongClick?.let { callback ->
+                    {
+                        haptics.perform(AeHapticEvent.HeavyImpact)
+                        callback()
+                    }
+                },
             )
-            if (toplist.updateFrequency.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(topStart = 0.dp, topEnd = 0.dp, bottomStart = 8.dp, bottomEnd = 0.dp),
-                    color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.65f),
-                    modifier = Modifier.align(Alignment.TopEnd),
-                ) {
-                    Text(
-                        text = toplist.updateFrequency,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.inverseOnSurface,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
-            }
-        }
+            .padding(bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        AeArtwork(
+            painter = rememberLocalArtworkPainter(context, cover, targetPx = 400),
+            contentDescription = null,
+            fallbackKey = displayTitle,
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f),
+        )
         Text(
-            text = toplist.name,
+            text = displayTitle,
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        val playText = formatPlayCount(toplist.playCount)
-        if (playText.isNotBlank()) {
+        val caption = toplist.updateFrequency.ifBlank { formatPlayCount(toplist.playCount) }
+        if (caption.isNotBlank()) {
             Text(
-                text = playText,
+                text = caption,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PlaylistCard(
     playlist: OnlinePlaylist,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    customTitle: String? = null,
+    customCover: ArtworkRef? = null,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val haptics = LocalAeHaptics.current
+    val displayTitle = customTitle?.takeIf(String::isNotBlank) ?: playlist.name
+    val cover = customCover ?: (playlist.coverUrl.takeIf(String::isNotBlank)?.let(ArtworkRef::Reference) ?: ArtworkRef.Missing)
     Column(
-        modifier = Modifier
-            .width(130.dp)
-            .clickable { onClick() },
-        verticalArrangement = Arrangement.spacedBy(AeSpacing.xs),
-    ) {
-        Box {
-            AeArtwork(
-                painter = rememberLocalArtworkPainter(context, ArtworkRef.Reference(playlist.coverUrl)),
-                contentDescription = playlist.name,
-                modifier = Modifier
-                    .size(130.dp)
-                    .clip(RoundedCornerShape(12.dp)),
+        modifier = modifier
+            .clip(MaterialTheme.shapes.medium)
+            .combinedClickable(
+                onClick = {
+                    haptics.perform(AeHapticEvent.LightClick)
+                    onClick()
+                },
+                onLongClick = onLongClick?.let { callback ->
+                    {
+                        haptics.perform(AeHapticEvent.HeavyImpact)
+                        callback()
+                    }
+                },
             )
-            val playText = formatPlayCount(playlist.playCount)
-            if (playText.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(topStart = 0.dp, topEnd = 0.dp, bottomStart = 8.dp, bottomEnd = 0.dp),
-                    color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.65f),
-                    modifier = Modifier.align(Alignment.TopEnd),
-                ) {
-                    Text(
-                        text = playText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.inverseOnSurface,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
-            }
-        }
+            .padding(bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        AeArtwork(
+            painter = rememberLocalArtworkPainter(context, cover, targetPx = 400),
+            contentDescription = null,
+            fallbackKey = displayTitle,
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f),
+        )
         Text(
-            text = playlist.name,
+            text = displayTitle,
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.Medium,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+        val playText = formatPlayCount(playlist.playCount)
+        if (playText.isNotBlank()) {
+            Text(
+                text = playText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

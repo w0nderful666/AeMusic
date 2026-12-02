@@ -3,7 +3,8 @@ package com.aemusic.design.effect
 /**
  * Visual specifications for AeMusic Liquid Glass (inspired by Haze 2.0 and iOS Material Hierarchy).
  *
- * Controls blur radius, clarity/opacity, tint, water-film sheen, and specular refraction highlights.
+ * Controls opacity, tint, water-film sheen, refraction highlights, and lower edge shading.
+ * The blur radius is retained for older preferences and backups.
  */
 data class AeGlassSpec(
     val enabled: Boolean = true,

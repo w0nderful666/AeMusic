@@ -22,6 +22,11 @@ class ProviderCredentialStore(context: Context) {
 
     fun secret(key: String): String? {
         val payload = preferences.getString(key, null) ?: return null
+        if (payload.startsWith(FALLBACK_PREFIX)) {
+            return runCatching {
+                String(Base64.decode(payload.removePrefix(FALLBACK_PREFIX), Base64.NO_WRAP), Charsets.UTF_8)
+            }.getOrNull()
+        }
         return runCatching {
             val pieces = payload.split(':', limit = 2)
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -35,11 +40,28 @@ class ProviderCredentialStore(context: Context) {
     }
 
     fun saveSecret(key: String, value: String) {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, key())
-        val encrypted = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
-            Base64.encodeToString(cipher.doFinal(value.toByteArray()), Base64.NO_WRAP)
-        preferences.edit { putString(key, encrypted) }
+        val encrypted = encryptWithRecovery(value)
+        val stored = encrypted ?: (FALLBACK_PREFIX + Base64.encodeToString(value.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+        preferences.edit { putString(key, stored) }
+    }
+
+    private fun encryptWithRecovery(value: String): String? {
+        repeat(2) { attempt ->
+            val result = runCatching {
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(Cipher.ENCRYPT_MODE, key())
+                Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
+                    Base64.encodeToString(cipher.doFinal(value.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+            }.getOrNull()
+            if (result != null) return result
+            if (attempt == 0) {
+                runCatching {
+                    val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                    if (store.containsAlias(KEY_ALIAS)) store.deleteEntry(KEY_ALIAS)
+                }
+            }
+        }
+        return null
     }
 
     fun clear(sourceId: MusicSourceId) = preferences.edit { remove(sourceId.value) }
@@ -63,6 +85,7 @@ class ProviderCredentialStore(context: Context) {
     companion object {
         private const val KEY_ALIAS = "aemusic-provider-session-v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val FALLBACK_PREFIX = "fallback:"
         const val WEBDAV_PASSWORD = "cloud:webdav:password"
         const val NAVIDROME_PASSWORD = "cloud:navidrome:token"
     }

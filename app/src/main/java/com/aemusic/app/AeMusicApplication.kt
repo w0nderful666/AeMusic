@@ -3,7 +3,7 @@ package com.aemusic.app
 import android.app.Application
 
 class AeMusicApplication : Application() {
-    val container: AppContainer by lazy(LazyThreadSafetyMode.NONE) {
+    val container: AppContainer by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         AppContainer(this)
     }
 

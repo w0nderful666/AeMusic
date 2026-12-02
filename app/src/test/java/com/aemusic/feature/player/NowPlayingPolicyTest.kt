@@ -5,6 +5,13 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class NowPlayingPolicyTest {
+    @Test fun queueHighlightUsesPositionAndActualTransportState() {
+        assertNull(queueItemStatus(index = 1, currentIndex = 2, playing = true, buffering = false))
+        assertEquals(QueueItemStatus.Paused, queueItemStatus(2, 2, playing = false, buffering = false))
+        assertEquals(QueueItemStatus.Playing, queueItemStatus(2, 2, playing = true, buffering = false))
+        assertEquals(QueueItemStatus.Buffering, queueItemStatus(2, 2, playing = true, buffering = true))
+    }
+
     @Test fun seekFractionRejectsUnknownDurationAndInvalidInput() {
         assertNull(seekPositionFromFraction(.5f, 0))
         assertNull(seekPositionFromFraction(Float.NaN, 100_000))

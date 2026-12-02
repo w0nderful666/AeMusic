@@ -12,13 +12,36 @@ internal object StreamRequestHeaders {
     }
 
     private val DEFAULT_BILIBILI_HEADERS = mapOf(
-        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Referer" to "https://www.bilibili.com/",
+        "Origin" to "https://www.bilibili.com",
+        "Accept-Encoding" to "identity",
     )
 
     private val DEFAULT_NETEASE_HEADERS = mapOf(
-        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Referer" to "https://music.163.com/",
+        "Accept-Encoding" to "identity",
+    )
+
+    private val DEFAULT_KUWO_HEADERS = mapOf(
+        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Referer" to "https://kuwo.cn/",
+        "Accept-Encoding" to "identity",
+    )
+
+    private val DEFAULT_QQ_HEADERS = mapOf(
+        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Referer" to "https://y.qq.com/",
+        "Origin" to "https://y.qq.com",
+        "Accept-Encoding" to "identity",
+    )
+
+    private val DEFAULT_MIGU_HEADERS = mapOf(
+        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Referer" to "https://music.migu.cn/",
+        "Origin" to "https://music.migu.cn",
+        "Accept-Encoding" to "identity",
     )
 
     @Synchronized fun put(key: String, headers: Map<String, String>) {
@@ -38,10 +61,16 @@ internal object StreamRequestHeaders {
         val host = runCatching { java.net.URI.create(url).host }.getOrNull()?.lowercase()
             ?: url.substringAfter("://").substringBefore('/').substringBefore(':').lowercase()
         return when {
-            host.contains("bilivideo.com") || host.contains("bilibili.com") || host.contains("bilivideo.cn") ->
+            host.contains("bilivideo.") || host.contains("bilibili.com") || host.contains("biliapi.net") || host.contains("akamaized.net") ->
                 DEFAULT_BILIBILI_HEADERS
-            host.contains("music.126.net") || host.contains("163.com") ->
+            host.contains("music.126.net") || host.contains("163.com") || host.contains("music.127.net") ->
                 DEFAULT_NETEASE_HEADERS
+            host.contains("kuwo.cn") ->
+                DEFAULT_KUWO_HEADERS
+            host.contains("qq.com") || host.contains("gtimg.cn") ->
+                DEFAULT_QQ_HEADERS
+            host.contains("migu.cn") ->
+                DEFAULT_MIGU_HEADERS
             else -> emptyMap()
         }
     }

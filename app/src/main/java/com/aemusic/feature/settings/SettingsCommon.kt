@@ -1,17 +1,50 @@
 package com.aemusic.feature.settings
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.aemusic.design.component.AeSurface
+import com.aemusic.design.component.AeSurfaceRole
+import com.aemusic.design.haptic.AeHapticEvent
+import com.aemusic.design.haptic.LocalAeHaptics
 import com.aemusic.design.icon.AeIcons
+import com.aemusic.design.theme.AeColorMode
 import com.aemusic.design.theme.AeSpacing
 import com.aemusic.design.theme.LocalAeCanvasPalette
 
@@ -20,6 +53,7 @@ fun SettingsSubpageHeader(
     title: String,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    eyebrow: String? = null,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     Row(
@@ -37,15 +71,24 @@ fun SettingsSubpageHeader(
             )
         }
         Spacer(Modifier.width(AeSpacing.xs))
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(1f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Column(Modifier.weight(1f)) {
+            if (!eyebrow.isNullOrBlank()) {
+                Text(
+                    text = eyebrow,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         actions()
     }
 }
@@ -58,105 +101,123 @@ fun SettingsCategoryCard(
     tag: String? = null,
     onClick: () -> Unit,
 ) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
-                contentColor = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(44.dp),
-            ) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp))
-                }
+    val haptics = LocalAeHaptics.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button) {
+                haptics.perform(AeHapticEvent.LightClick)
+                onClick()
             }
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    if (tag != null) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                            contentColor = MaterialTheme.colorScheme.primary,
-                        ) {
-                            Text(
-                                tag,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
+            .padding(horizontal = AeSpacing.md, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AeSpacing.md),
+    ) {
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.size(40.dp),
+        ) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
+            }
+        }
+        Column(Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f, fill = false),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (!tag.isNullOrBlank()) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    ) {
+                        Text(
+                            text = tag,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
-            Icon(
-                AeIcons.ChevronRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                modifier = Modifier.size(20.dp),
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
+        Icon(
+            imageVector = AeIcons.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 
 @Composable
-fun SettingsGroup(title: String, content: @Composable () -> Unit) {
+fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(AeSpacing.xs)) {
         Text(
-            title,
-            Modifier.padding(horizontal = AeSpacing.sm),
-            color = LocalAeCanvasPalette.current.contentVariant,
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
+            text = title,
+            modifier = Modifier.padding(horizontal = AeSpacing.xs),
+            color = LocalAeCanvasPalette.current.contentVariant.takeIf { it.alpha > 0f }
+                ?: MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelLarge,
+            letterSpacing = 0.3.sp,
         )
-        Surface(
-            Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.extraLarge,
-            color = MaterialTheme.colorScheme.surfaceContainer,
-            contentColor = MaterialTheme.colorScheme.onSurface,
+        AeSurface(
+            role = AeSurfaceRole.Content,
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Column { content() }
+            Column(modifier = Modifier.fillMaxWidth(), content = content)
         }
     }
 }
 
 @Composable
-fun ToggleRow(title: String, description: String, checked: Boolean, onChecked: (Boolean) -> Unit) {
+fun ToggleRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onChecked: (Boolean) -> Unit,
+) {
+    val haptics = LocalAeHaptics.current
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable { onChecked(!checked) }
-            .padding(horizontal = AeSpacing.md, vertical = AeSpacing.sm),
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = { next ->
+                    haptics.perform(AeHapticEvent.ToggleSwitch)
+                    onChecked(next)
+                },
+            )
+            .padding(horizontal = AeSpacing.md, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(AeSpacing.md),
     ) {
         SettingText(title, description, Modifier.weight(1f))
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = null,
             thumbContent = if (checked) {
                 { Icon(AeIcons.Check, null, Modifier.size(SwitchDefaults.IconSize)) }
@@ -165,6 +226,7 @@ fun ToggleRow(title: String, description: String, checked: Boolean, onChecked: (
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SliderRow(
     title: String,
@@ -172,28 +234,69 @@ fun SliderRow(
     enabled: Boolean,
     valueLabel: String,
     valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    description: String? = null,
+    steps: Int = 0,
     onValueChange: (Float) -> Unit,
 ) {
+    val haptics = LocalAeHaptics.current
+    val span = (valueRange.endInclusive - valueRange.start).takeIf { it > 0f } ?: 1f
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = AeSpacing.md, vertical = AeSpacing.sm),
+            .padding(horizontal = AeSpacing.md, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-            Text(valueLabel, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(end = AeSpacing.sm),
+            )
+            Text(
+                text = valueLabel,
+                color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+            )
         }
-        Slider(value, onValueChange, Modifier.fillMaxWidth(), enabled = enabled, valueRange = valueRange)
+        if (!description.isNullOrBlank()) {
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Slider(
+            value = value,
+            onValueChange = { next ->
+                haptics.onSliderMove(((next - valueRange.start) / span).coerceIn(0f, 1f))
+                onValueChange(next)
+            },
+            onValueChangeFinished = { haptics.resetSliderTracking() },
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics { contentDescription = "$title, $valueLabel" },
+            enabled = enabled,
+            valueRange = valueRange,
+            steps = steps,
+        )
     }
 }
 
 @Composable
 fun NavigationRow(title: String, description: String, onClick: () -> Unit) {
+    val haptics = LocalAeHaptics.current
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = AeSpacing.md, vertical = AeSpacing.md),
+            .clickable(role = Role.Button) {
+                haptics.perform(AeHapticEvent.LightClick)
+                onClick()
+            }
+            .padding(horizontal = AeSpacing.md, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(AeSpacing.md),
     ) {
@@ -204,14 +307,19 @@ fun NavigationRow(title: String, description: String, onClick: () -> Unit) {
 
 @Composable
 fun SettingText(title: String, description: String, modifier: Modifier = Modifier) {
-    Column(modifier) {
-        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-        Text(description, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(title, style = MaterialTheme.typography.titleMedium)
+        if (description.isNotBlank()) {
+            Text(description, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        }
     }
 }
 
 @Composable
-fun GroupDivider() = HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+fun GroupDivider() = HorizontalDivider(
+    modifier = Modifier.padding(horizontal = AeSpacing.md),
+    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f),
+)
 
 @Composable
 fun languageLabel(option: AppLanguage): String = when (option) {
@@ -221,11 +329,21 @@ fun languageLabel(option: AppLanguage): String = when (option) {
 }
 
 @Composable
+fun colorModeLabel(mode: AeColorMode): String = when (mode) {
+    AeColorMode.SYSTEM -> localized("System", "跟随系统")
+    AeColorMode.LIGHT -> localized("Light", "浅色")
+    AeColorMode.DARK -> localized("Dark", "深色")
+    AeColorMode.OLED -> localized("OLED Black", "纯黑 OLED")
+}
+
+@Composable
 fun strengthLabel(value: Float): String = when {
-    value < 0.18f -> localized("Subtle", "柔和")
-    value < 0.48f -> localized("Balanced", "标准")
-    value < 0.78f -> localized("Vivid", "鲜明")
-    else -> localized("Immersive", "沉浸")
+    value <= 0f -> localized("Off", "关闭")
+    value < 0.45f -> localized("Soft", "柔和")
+    value < 0.85f -> localized("Standard", "标准")
+    value < 1.15f -> localized("Rich", "浓郁")
+    value < 1.40f -> localized("Immersive", "沉浸")
+    else -> localized("Max", "最高")
 }
 
 fun formatBytes(bytes: Long): String = when {

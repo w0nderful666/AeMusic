@@ -6,6 +6,7 @@ import com.aemusic.core.network.AeNetworkClient
 import com.aemusic.provider.*
 import com.aemusic.core.diagnostics.DiagnosticEventStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -32,18 +33,48 @@ class NeteaseProvider(
     }
 
     override suspend fun search(query: String, limit: Int): ProviderResult<List<Track>> = guarded {
-        if (query.isBlank()) return@guarded ProviderResult.Success(emptyList())
-        val fields = mapOf("s" to query.trim(), "type" to "1", "offset" to "0", "limit" to limit.coerceIn(1, 50).toString())
-        val root = http.postFormJson("https://music.163.com/api/cloudsearch/pc", fields, searchHeaders()).obj()
-        val songs = root?.obj("result")?.arr("songs").orEmpty()
-        val parsed = songs.mapNotNull(::parseTrack)
+        val term = normalizeSearchQuery(query)
+        if (term.isBlank()) return@guarded ProviderResult.Success(emptyList())
+        val response = searchTrackPages(limit) { page, pageSize ->
+            val fields = mapOf("s" to term, "type" to "1", "offset" to (page * pageSize).toString(), "limit" to pageSize.toString())
+            val primary = http.postFormJson("https://music.163.com/api/cloudsearch/pc", fields, headers(effectiveCookie())).obj()
+            val root = if (primary?.int("code") == 200) {
+                primary
+            } else {
+                val legacy = runCatching {
+                    http.postFormJson("https://music.163.com/api/search/get/web", fields, headers(effectiveCookie())).obj()
+                }.getOrNull()
+                if (legacy?.int("code") == 200) legacy else (primary ?: legacy)
+            }
+            val code = root?.int("code") ?: -1
+            if (code != 200) {
+                ProviderResult.Failure(when (code) {
+                    301, 302 -> ProviderFailure.Authentication("NetEase search requires a valid session")
+                    405, 429, 509 -> ProviderFailure.RateLimited("NetEase search is rate limited")
+                    else -> ProviderFailure.Unavailable("NetEase search returned code $code")
+                })
+            } else {
+                val result = root?.obj("result")
+                val songs = result?.arr("songs")
+                if (songs == null && (result == null || !result.containsKey("songCount") || result.int("songCount") != 0)) {
+                    ProviderResult.Failure(ProviderFailure.Parse("NetEase search omitted song list"))
+                } else {
+                    val rows = songs.orEmpty()
+                    ProviderResult.Success(SearchTrackPage(rows.mapNotNull(::parseTrack), rows.size >= pageSize && (page + 1) * pageSize < result.int("songCount")))
+                }
+            }
+        }
+        if (response is ProviderResult.Failure) return@guarded response
+        val parsed = (response as ProviderResult.Success).value
         val missingArtworkIds = parsed.filter { it.artwork is ArtworkRef.Missing }.map { it.id.value }
-        val artworkById = if (missingArtworkIds.isEmpty()) emptyMap() else fetchArtwork(missingArtworkIds)
+        val artworkById = if (missingArtworkIds.isEmpty()) emptyMap() else {
+            withTimeoutOrNull(1_500) { fetchArtwork(missingArtworkIds) }.orEmpty()
+        }
         val result = parsed.map { track ->
             artworkById[track.id.value]?.let { track.copy(artwork = ArtworkRef.Reference(it)) } ?: track
         }
         diagnostics?.record("provider", "netease-search", SOURCE.value, outcome = "success", detail = "results=${result.size}; missingArtwork=${result.count { it.artwork is ArtworkRef.Missing }}")
-        ProviderResult.Success(result)
+        ProviderResult.Success(result, isPartial = response.isPartial)
     }
 
     suspend fun searchTracks(query: String, limit: Int): List<Track> = when (val result = search(query, limit)) {
@@ -81,8 +112,10 @@ class NeteaseProvider(
 
     suspend fun lyrics(mediaId: String): String? = guarded {
         val encoded = java.net.URLEncoder.encode(mediaId, Charsets.UTF_8.name())
-        val root = http.getJson("https://music.163.com/api/song/lyric?id=$encoded&lv=1&kv=1&tv=-1", headers(effectiveCookie())).obj()
-        ProviderResult.Success(root?.obj("lrc")?.text("lyric")?.takeIf(String::isNotBlank))
+        val root = http.getJson("https://music.163.com/api/song/lyric?id=$encoded&lv=1&kv=1&tv=-1&rv=-1", headers(effectiveCookie())).obj()
+        val secondary = root?.obj("tlyric")?.text("lyric")?.takeIf(String::isNotBlank)
+            ?: root?.obj("romalrc")?.text("lyric")?.takeIf(String::isNotBlank)
+        ProviderResult.Success(mergeBilingualLrc(root?.obj("lrc")?.text("lyric"), secondary))
     }.let { (it as? ProviderResult.Success)?.value }
 
     override suspend fun resolve(reference: PlaybackReference.Provider, quality: StreamQuality): ProviderResult<ResolvedStream> = guarded {
@@ -290,6 +323,45 @@ internal fun isLikelyAudioProbe(contentType: String?, finalUrl: String): Boolean
 internal fun isNeteasePreview(data: JsonObject): Boolean =
     data["freeTrialInfo"]?.let { it !is JsonNull } == true ||
         data["freeTrialSegmentInfo"]?.let { it !is JsonNull } == true || data.bool("freeTrial")
+
+private val LRC_LINE_REGEX = Regex("^((?:\\[\\d{1,3}:[0-5]\\d(?:[.:]\\d{1,3})?])+)(.*)$")
+private val LRC_STAMP_REGEX = Regex("\\[(\\d{1,3}):([0-5]\\d)(?:[.:](\\d{1,3}))?]")
+
+internal fun mergeBilingualLrc(originalLrc: String?, translatedLrc: String?): String? {
+    val original = originalLrc?.takeIf(String::isNotBlank) ?: return null
+    val translated = translatedLrc?.takeIf(String::isNotBlank) ?: return original
+    fun normalizedStampKey(tag: String): String {
+        val match = LRC_STAMP_REGEX.find(tag) ?: return tag
+        val minutes = match.groupValues[1].padStart(2, '0')
+        val seconds = match.groupValues[2].padStart(2, '0')
+        val millis = match.groupValues[3].padEnd(3, '0')
+        return "$minutes:$seconds.$millis"
+    }
+    val translations = LinkedHashMap<String, String>()
+    translated.lineSequence().forEach { raw ->
+        val match = LRC_LINE_REGEX.matchEntire(raw.trim()) ?: return@forEach
+        val text = match.groupValues[2].trim()
+        if (text.isBlank() || text == "//") return@forEach
+        LRC_STAMP_REGEX.findAll(match.groupValues[1]).forEach { tag ->
+            translations.putIfAbsent(normalizedStampKey(tag.value), text)
+        }
+    }
+    if (translations.isEmpty()) return original
+    val merged = ArrayList<String>()
+    original.lineSequence().forEach { raw ->
+        merged.add(raw)
+        val match = LRC_LINE_REGEX.matchEntire(raw.trim()) ?: return@forEach
+        val originalText = match.groupValues[2].trim()
+        if (originalText.isBlank()) return@forEach
+        LRC_STAMP_REGEX.findAll(match.groupValues[1]).forEach { tag ->
+            val translatedText = translations[normalizedStampKey(tag.value)] ?: return@forEach
+            if (!translatedText.equals(originalText, ignoreCase = true)) {
+                merged.add("${tag.value}$translatedText")
+            }
+        }
+    }
+    return merged.joinToString("\n")
+}
 
 private suspend fun <T> guarded(block: suspend () -> ProviderResult<T>): ProviderResult<T> = try { block() } catch (cancelled: CancellationException) { throw cancelled } catch (e: Exception) { ProviderResult.Failure(ProviderFailure.Network(e.message)) }
 private suspend fun <T> networkAttempt(block: suspend () -> T): T? = try { block() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }

@@ -5,9 +5,15 @@ import com.aemusic.core.model.*
 import com.aemusic.core.network.AeNetworkClient
 import com.aemusic.provider.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import java.net.URLEncoder
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 
 data class BilibiliPart(val page: Int, val cid: String, val title: String, val artist: String, val durationMs: Long)
 data class BilibiliCollection(val bvid: String, val title: String, val author: String, val artworkUrl: String?, val parts: List<BilibiliPart>)
@@ -19,9 +25,14 @@ class BilibiliProvider(
     private val saveAnonymousCookie: (String) -> Unit,
     private val diagnostics: DiagnosticEventStore? = null,
 ) : SearchProvider, StreamProvider, LoginProvider {
-    private val favoriteFoldersCache = mutableMapOf<Int, CachedValue<List<com.aemusic.provider.netease.OnlinePlaylist>>>()
-    private val favoriteTracksCache = mutableMapOf<String, CachedValue<List<Track>>>()
-    private val collectionCache = mutableMapOf<String, CachedValue<BilibiliCollection>>()
+    private val favoriteFoldersCache = ConcurrentHashMap<Int, CachedValue<List<com.aemusic.provider.netease.OnlinePlaylist>>>()
+    private val favoriteTracksCache = ConcurrentHashMap<String, CachedValue<List<Track>>>()
+    private val collectionCache = ConcurrentHashMap<String, CachedValue<BilibiliCollection>>()
+    private val wbiKeyMutex = Mutex()
+    private val spiMutex = Mutex()
+    private var cachedWbiKey: CachedValue<String>? = null
+    @Volatile
+    private var lastSpiRefreshEpochMs: Long = 0L
     @Volatile
     var candidateLimit: Int = DEFAULT_CANDIDATE_LIMIT
         set(value) { field = value.coerceIn(1, MAX_CANDIDATE_LIMIT) }
@@ -37,23 +48,101 @@ class BilibiliProvider(
     }
 
     override suspend fun search(query: String, limit: Int): ProviderResult<List<Track>> = guarded {
-        if (query.isBlank()) return@guarded ProviderResult.Success(emptyList())
-        val encoded = encode(query.trim())
-        val root = http.getJson(
-            "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=$encoded&page=1&page_size=${limit.coerceIn(1, 20)}",
-            headers(effectiveCookie()),
-        ).obj()
-        val code = root?.int("code") ?: -1
-        if (code != 0) return@guarded if (code in setOf(-412, -352)) ProviderResult.Failure(ProviderFailure.RateLimited(root?.text("message")))
-        else ProviderResult.Failure(ProviderFailure.Unavailable(root?.text("message")))
-        val tracks = root?.obj("data")?.arr("result").orEmpty().mapNotNull(::parseTrack)
-        diagnostics?.record("provider", "bilibili-search", SOURCE.value, outcome = "success", detail = "results=${tracks.size}")
-        ProviderResult.Success(tracks)
+        val term = normalizeSearchQuery(query)
+        if (term.isBlank()) return@guarded ProviderResult.Success(emptyList())
+        var activeCookie = ensureAnonymousCookie()
+        val refererHeaders = mapOf(
+            "Origin" to "https://search.bilibili.com",
+            "Referer" to "https://search.bilibili.com/video?keyword=${encode(term)}",
+        )
+        searchTrackPages(limit) { page, pageSize ->
+            val parameters = mapOf(
+                "search_type" to "video", "keyword" to term, "page" to (page + 1).toString(),
+                "page_size" to pageSize.toString(), "platform" to "pc", "web_location" to "1430654",
+            )
+            var requestHeaders = headers(activeCookie) + refererHeaders
+            val (response, musicZoneTracks) = coroutineScope {
+                val musicZoneJob = if (page == 0) {
+                    async {
+                        try {
+                            withTimeoutOrNull(3_500L) {
+                                val musicRes = bilibiliSearchData(searchResponse(parameters + ("tids" to "3"), requestHeaders))
+                                (musicRes as? ProviderResult.Success)?.value?.arr("result").orEmpty().mapNotNull(::parseTrack)
+                            }.orEmpty()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                    }
+                } else null
+                var primary = bilibiliSearchData(searchResponse(parameters, requestHeaders))
+                if (primary is ProviderResult.Failure && primary.reason is ProviderFailure.RateLimited && page == 0) {
+                    activeCookie = ensureAnonymousCookie(forceRefresh = true)
+                    requestHeaders = headers(activeCookie) + refererHeaders
+                    primary = bilibiliSearchData(searchResponse(parameters, requestHeaders))
+                }
+                primary to (musicZoneJob?.await().orEmpty())
+            }
+            when (response) {
+                is ProviderResult.Failure -> response
+                is ProviderResult.Success -> {
+                    val data = response.value
+                    val rows = data.arr("result")
+                    if (rows == null) {
+                        if (data.containsKey("numResults") && data.int("numResults") == 0) {
+                            ProviderResult.Success(SearchTrackPage(musicZoneTracks, false))
+                        } else ProviderResult.Failure(ProviderFailure.Parse("Bilibili search omitted result list"))
+                    } else {
+                        val tracks = (musicZoneTracks + rows.mapNotNull(::parseTrack)).distinctBy { it.id }
+                        val total = data.int("numResults")
+                        diagnostics?.record(
+                            "provider",
+                            "bilibili-search",
+                            SOURCE.value,
+                            outcome = "success",
+                            detail = "page=${page + 1}; results=${tracks.size}; musicZone=${musicZoneTracks.size}",
+                        )
+                        ProviderResult.Success(SearchTrackPage(tracks, rows.size >= pageSize && (total == 0 || (page + 1) * pageSize < total)))
+                    }
+                }
+            }
+        }
     }
 
-    suspend fun collection(bvid: String): ProviderResult<BilibiliCollection> = guarded {
-        collectionCache[bvid]?.takeIf { it.isFresh() }?.let { return@guarded ProviderResult.Success(it.value) }
-        val data = http.getJson("https://api.bilibili.com/x/web-interface/view?bvid=${encode(bvid)}", videoHeaders(bvid)).obj()?.obj("data")
+    private suspend fun searchResponse(parameters: Map<String, String>, requestHeaders: Map<String, String>): JsonObject? {
+        try {
+            var key = wbiKey(requestHeaders)
+            var root = http.getJson(
+                "https://api.bilibili.com/x/web-interface/wbi/search/type?" + signWbiParameters(parameters, key, System.currentTimeMillis() / 1000),
+                requestHeaders,
+            ).obj()
+            if (root?.int("code") in setOf(-400, -403)) {
+                key = wbiKey(requestHeaders, invalidKey = key)
+                root = http.getJson(
+                    "https://api.bilibili.com/x/web-interface/wbi/search/type?" + signWbiParameters(parameters, key, System.currentTimeMillis() / 1000),
+                    requestHeaders,
+                ).obj()
+            }
+            if (root?.int("code") != -404) return root
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (searchRequestFailure(error) is ProviderFailure.RateLimited) throw error
+            diagnostics?.record("provider", "bilibili-search-fallback", SOURCE.value, outcome = "legacy", detail = "wbi-request-or-key-unavailable")
+        }
+        val query = parameters.entries.joinToString("&") { (name, value) -> "${encode(name)}=${encode(value)}" }
+        return http.getJson("https://api.bilibili.com/x/web-interface/search/type?$query", requestHeaders).obj()
+    }
+
+    fun peekCollection(bvid: String): BilibiliCollection? =
+        collectionCache[bvid]?.takeIf { it.isFresh() }?.value
+
+    suspend fun collection(bvid: String, forceRefresh: Boolean = false): ProviderResult<BilibiliCollection> = guarded {
+        if (!forceRefresh) {
+            collectionCache[bvid]?.takeIf { it.isFresh() }?.let { return@guarded ProviderResult.Success(it.value) }
+        }
+        val data = http.getJson("https://api.bilibili.com/x/web-interface/view?bvid=${encode(bvid)}", videoHeadersSuspending(bvid)).obj()?.obj("data")
             ?: return@guarded ProviderResult.Failure(ProviderFailure.Unavailable("Video not found"))
         val author = data.obj("owner")?.text("name").orEmpty()
         val parts = data.arr("pages").orEmpty().mapNotNull { element ->
@@ -156,6 +245,33 @@ class BilibiliProvider(
         ProviderResult.Success(tracks)
     }
 
+    fun peekFavoriteFolderDetail(
+        mediaId: String,
+        title: String,
+        coverUrl: String?,
+        creator: String?,
+        expectedTrackCount: Int,
+        page: Int = 1,
+        pageSize: Int = 20,
+    ): com.aemusic.provider.netease.OnlinePlaylistDetail? {
+        val cookie = effectiveCookie()
+        val cacheKey = "${cookie.hashCode()}:$mediaId:$page:$pageSize"
+        val tracks = favoriteTracksCache[cacheKey]?.takeIf { it.isFresh() }?.value ?: return null
+        val resolvedCover = coverUrl?.takeIf(String::isNotBlank)
+            ?: (tracks.firstOrNull()?.artwork as? ArtworkRef.Reference)?.key
+            ?: ""
+        return com.aemusic.provider.netease.OnlinePlaylistDetail(
+            id = mediaId,
+            name = title,
+            coverUrl = resolvedCover,
+            creator = creator.orEmpty(),
+            description = "B站个人收藏夹",
+            playCount = 0L,
+            trackCount = expectedTrackCount.takeIf { it > 0 } ?: tracks.size,
+            tracks = tracks,
+        )
+    }
+
     suspend fun favoriteFolderDetail(
         mediaId: String,
         title: String,
@@ -197,40 +313,108 @@ class BilibiliProvider(
 
     override suspend fun resolve(reference: PlaybackReference.Provider, quality: StreamQuality): ProviderResult<ResolvedStream> = guarded {
         val bvid = reference.mediaId
-        val requestHeaders = videoHeaders(bvid)
+        var requestHeaders = videoHeadersSuspending(bvid)
         val cid = reference.partId ?: when (val result = collection(bvid)) {
             is ProviderResult.Success -> result.value.parts.firstOrNull()?.cid
             is ProviderResult.Failure -> null
         } ?: return@guarded ProviderResult.Failure(ProviderFailure.Unavailable("Video part not found"))
-        val fnval = if (quality == StreamQuality.Lossless) (4048 or 4096) else 4048
-        val root = http.getJson(
-            "https://api.bilibili.com/x/player/playurl?bvid=${encode(bvid)}&cid=${encode(cid)}&fnval=$fnval&fnver=0&fourk=1&otype=json",
-            requestHeaders,
-        ).obj()
-        val code = root?.int("code") ?: -1
-        if (code != 0) return@guarded if (code in setOf(-412, -352)) ProviderResult.Failure(ProviderFailure.RateLimited(root?.text("message")))
-        else ProviderResult.Failure(ProviderFailure.Unavailable(root?.text("message")))
+        var root = playUrl(bvid, cid, requestHeaders, quality)
+        var code = root?.int("code") ?: -1
+        if (code in setOf(-412, -352) || root?.obj("data")?.text("v_voucher")?.isNotBlank() == true) {
+            requestHeaders = videoHeadersSuspending(bvid, forceRefreshSpi = true)
+            root = playUrl(bvid, cid, requestHeaders, quality)
+            code = root?.int("code") ?: -1
+        }
+        if (code != 0) return@guarded ProviderResult.Failure(
+            when (code) {
+                -412, -352 -> ProviderFailure.RateLimited(root?.text("message"))
+                -101, -111 -> ProviderFailure.Authentication(root?.text("message"))
+                else -> ProviderFailure.Unavailable(root?.text("message"))
+            },
+        )
         val candidates = orderStreamCandidates(parseAudioCandidates(root?.obj("data")?.obj("dash")), quality)
             .take(candidateLimit)
-        if (candidates.isEmpty()) return@guarded ProviderResult.Failure(ProviderFailure.Unavailable("No DASH audio"))
+        val cdnHeaders = mediaHeaders(bvid)
         val isLoggedIn = accountCookie()?.isNotBlank() == true
         for (candidate in candidates) {
             val urls = sortCdnCandidates(candidate.urls)
             for ((index, url) in urls.withIndex()) {
-                val probe = try { http.probeMedia(url, requestHeaders) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+                val probe = try { http.probeMedia(url, cdnHeaders) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
                 if (probe?.successful == true) {
                     val ordered = listOf(probe.finalUrl) + urls.filterIndexed { candidateIndex, value -> candidateIndex != index && value != probe.finalUrl }
-                    diagnostics?.record("provider", "bilibili-resolve", SOURCE.value, bvid, "success", "${candidate.label}; loggedIn=$isLoggedIn; br=${candidate.bitrate}; candidates=${ordered.size}")
+                    val qualityLabel = when {
+                        quality != StreamQuality.Lossless || candidate.lossless -> candidate.label
+                        candidates.any { it.lossless } -> "${candidate.label} · 无损音轨暂不可用"
+                        else -> "${candidate.label} · 服务端未返回无损音轨"
+                    }
+                    diagnostics?.record("provider", "bilibili-resolve", SOURCE.value, bvid, "success", "$qualityLabel; audioId=${candidate.audioId}; loggedIn=$isLoggedIn; br=${candidate.bitrate}; candidates=${ordered.size}")
                     return@guarded ProviderResult.Success(
                         ResolvedStream(
-                            ordered.first(), requestHeaders, ordered.drop(1), System.currentTimeMillis() + 2 * 60 * 60_000,
-                            candidate.bitrate, candidate.mimeType, candidate.codec, candidate.label ?: "B站 DASH",
+                            ordered.first(), cdnHeaders, ordered.drop(1),
+                            parseUrlDeadlineEpochMs(ordered.first()) ?: (System.currentTimeMillis() + 2 * 60 * 60_000),
+                            candidate.bitrate, candidate.mimeType, candidate.codec, qualityLabel ?: "B站 DASH",
                         ),
                     )
                 }
             }
         }
-        ProviderResult.Failure(ProviderFailure.Unavailable("DASH candidates failed media probe"))
+        val durlUrls = sortCdnCandidates(parseDurlUrls(root?.obj("data")))
+        for ((index, url) in durlUrls.withIndex()) {
+            val probe = try { http.probeMedia(url, cdnHeaders) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+            if (probe?.successful == true) {
+                val ordered = listOf(probe.finalUrl) + durlUrls.filterIndexed { candidateIndex, value -> candidateIndex != index && value != probe.finalUrl }
+                diagnostics?.record("provider", "bilibili-resolve-durl", SOURCE.value, bvid, "success", "mp4-fallback; loggedIn=$isLoggedIn; candidates=${ordered.size}")
+                return@guarded ProviderResult.Success(
+                    ResolvedStream(
+                        ordered.first(), cdnHeaders, ordered.drop(1),
+                        parseUrlDeadlineEpochMs(ordered.first()) ?: (System.currentTimeMillis() + 30 * 60_000),
+                        mimeType = probe.contentType ?: "video/mp4", qualityLabel = "B站 MP4 音轨",
+                    ),
+                )
+            }
+        }
+        ProviderResult.Failure(ProviderFailure.Unavailable(if (candidates.isEmpty()) "No playable audio stream" else "DASH candidates failed media probe"))
+    }
+
+    private suspend fun playUrl(bvid: String, cid: String, requestHeaders: Map<String, String>, quality: StreamQuality): JsonObject? {
+        val parameters = buildPlayUrlParameters(bvid, cid, anonymous = accountCookie().isNullOrBlank(), quality = quality)
+        try {
+            var key = wbiKey(requestHeaders)
+            var response = http.getJson(
+                "https://api.bilibili.com/x/player/wbi/playurl?" + signWbiParameters(parameters, key, System.currentTimeMillis() / 1_000),
+                requestHeaders,
+            ).obj()
+            if (response?.int("code") in setOf(-400, -403) || response?.obj("data")?.text("v_voucher")?.isNotBlank() == true) {
+                key = wbiKey(requestHeaders, invalidKey = key)
+                response = http.getJson(
+                    "https://api.bilibili.com/x/player/wbi/playurl?" + signWbiParameters(parameters, key, System.currentTimeMillis() / 1_000),
+                    requestHeaders,
+                ).obj()
+            }
+            val code = response?.int("code")
+            val data = response?.obj("data")
+            if (code == 0 && (data?.obj("dash") != null || data?.arr("durl")?.isNotEmpty() == true)) return response
+            if (code in setOf(-101, -111, -412, -352)) return response
+            diagnostics?.record("provider", "bilibili-playurl-fallback", SOURCE.value, bvid, "legacy", "wbi-code=$code")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            diagnostics?.record("provider", "bilibili-playurl-fallback", SOURCE.value, bvid, "legacy", "wbi-request-or-key-unavailable")
+        }
+        // The legacy endpoint remains a compatibility route when WBI keys or its response are unavailable.
+        val query = parameters.entries.joinToString("&") { (name, value) -> "${encode(name)}=${encode(value)}" }
+        return http.getJson("https://api.bilibili.com/x/player/playurl?$query", requestHeaders).obj()
+    }
+
+    private suspend fun wbiKey(requestHeaders: Map<String, String>, invalidKey: String? = null): String = wbiKeyMutex.withLock {
+        cachedWbiKey?.takeIf {
+            it.value != invalidKey && System.currentTimeMillis() - it.savedAtEpochMs < WBI_KEY_CACHE_TTL_MS
+        }?.let { return@withLock it.value }
+        val images = http.getJson("https://api.bilibili.com/x/web-interface/nav", requestHeaders).obj()?.obj("data")?.obj("wbi_img")
+            ?: throw IllegalStateException("WBI keys unavailable")
+        val key = wbiMixinKey(images.text("img_url"), images.text("sub_url"))
+        cachedWbiKey = CachedValue(key)
+        key
     }
 
     private fun parseTrack(element: JsonElement): Track? {
@@ -245,17 +429,62 @@ class BilibiliProvider(
         )
     }
 
+    internal suspend fun ensureAnonymousCookie(forceRefresh: Boolean = false): String {
+        val account = accountCookie()?.takeIf(String::isNotBlank)
+        if (account != null && !forceRefresh && account.contains("buvid3=") && account.contains("CURRENT_FNVAL=")) {
+            return account
+        }
+        val existingAnon = anonymousCookie()?.takeIf(String::isNotBlank)
+        val spiFresh = lastSpiRefreshEpochMs == 0L || System.currentTimeMillis() - lastSpiRefreshEpochMs < SPI_REFRESH_TTL_MS
+        if (!forceRefresh && existingAnon != null && existingAnon.contains("buvid4=") && spiFresh) {
+            return effectiveCookie()
+        }
+        spiMutex.withLock {
+            val latestAnon = anonymousCookie()?.takeIf(String::isNotBlank)
+            val now = System.currentTimeMillis()
+            val lockFresh = lastSpiRefreshEpochMs > 0L && now - lastSpiRefreshEpochMs < SPI_REFRESH_TTL_MS
+            if (!forceRefresh && latestAnon != null && latestAnon.contains("buvid4=") && lockFresh) {
+                return@withLock
+            }
+            try {
+                val data = http.getJson("https://api.bilibili.com/x/frontend/finger/spi", headers(null)).obj()?.obj("data")
+                val b3 = data?.text("b_3").orEmpty()
+                val b4 = data?.text("b_4").orEmpty()
+                if (b3.isNotBlank()) {
+                    val cookie = buildList {
+                        add("buvid3=$b3")
+                        if (b4.isNotBlank()) add("buvid4=$b4")
+                        add("b_nut=${now / 1_000}")
+                        add("CURRENT_FNVAL=4048")
+                    }.joinToString("; ")
+                    saveAnonymousCookie(cookie)
+                    lastSpiRefreshEpochMs = now
+                    diagnostics?.record("provider", "bilibili-spi", SOURCE.value, outcome = "success", detail = "buvid4=${b4.isNotBlank()}")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                diagnostics?.record("provider", "bilibili-spi", SOURCE.value, outcome = "fallback", detail = "local-buvid")
+            }
+        }
+        return effectiveCookie()
+    }
+
     internal fun effectiveCookie(): String {
         val account = accountCookie()?.takeIf(String::isNotBlank)
         if (account != null) {
-            val hasBuvid = account.contains("buvid3=")
+            val hasBuvid3 = account.contains("buvid3=")
+            val hasBuvid4 = account.contains("buvid4=")
             val hasFnval = account.contains("CURRENT_FNVAL=")
-            if (hasBuvid && hasFnval) return account
+            if (hasBuvid3 && hasBuvid4 && hasFnval) return account
             val anon = anonymousCookie()?.takeIf(String::isNotBlank) ?: newAnonymousCookie().also(saveAnonymousCookie)
+            val anonParts = anon.split(";").map(String::trim)
             val extras = buildList {
-                if (!hasBuvid) {
-                    val buvidPart = anon.split(";").map(String::trim).firstOrNull { it.startsWith("buvid3=") }
-                    if (buvidPart != null) add(buvidPart)
+                if (!hasBuvid3) {
+                    anonParts.firstOrNull { it.startsWith("buvid3=") }?.let(::add)
+                }
+                if (!hasBuvid4) {
+                    anonParts.firstOrNull { it.startsWith("buvid4=") }?.let(::add)
                 }
                 if (!hasFnval) {
                     add("CURRENT_FNVAL=4048")
@@ -269,7 +498,7 @@ class BilibiliProvider(
     private fun newAnonymousCookie(): String {
         val random = SecureRandom()
         val value = ByteArray(21).also(random::nextBytes).joinToString("") { "%02x".format(it.toInt() and 0xff) } + "infoc"
-        return "buvid3=$value; b_nut=123456789; CURRENT_FNVAL=4048"
+        return "buvid3=$value; b_nut=${System.currentTimeMillis() / 1_000}; CURRENT_FNVAL=4048"
     }
 
     private data class CachedValue<T>(
@@ -284,11 +513,21 @@ class BilibiliProvider(
         cookie?.takeIf(String::isNotBlank)?.let { put("Cookie", it) }
     }
     private fun videoHeaders(bvid: String) = headers(effectiveCookie()) + mapOf("Referer" to "https://www.bilibili.com/video/$bvid", "Accept-Encoding" to "identity")
+    private suspend fun videoHeadersSuspending(bvid: String, forceRefreshSpi: Boolean = false) =
+        headers(ensureAnonymousCookie(forceRefreshSpi)) + mapOf("Referer" to "https://www.bilibili.com/video/$bvid", "Accept-Encoding" to "identity")
+    private fun mediaHeaders(bvid: String) = mapOf(
+        "User-Agent" to USER_AGENT,
+        "Referer" to "https://www.bilibili.com/video/$bvid",
+        "Origin" to "https://www.bilibili.com",
+        "Accept-Encoding" to "identity",
+    )
 
     companion object {
         private const val DEFAULT_CANDIDATE_LIMIT = 15
         private const val MAX_CANDIDATE_LIMIT = 25
         private const val FAVORITES_CACHE_TTL_MS = 15 * 60_000L
+        private const val WBI_KEY_CACHE_TTL_MS = 6 * 60 * 60_000L
+        private const val SPI_REFRESH_TTL_MS = 24 * 60 * 60_000L
         val SOURCE = MusicSourceId("bilibili")
         val ANONYMOUS_SOURCE = MusicSourceId("bilibili-anonymous")
         private const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -296,28 +535,92 @@ class BilibiliProvider(
         private fun secureUrl(value: String): String? = value.takeIf(String::isNotBlank)?.let { when { it.startsWith("//") -> "https:$it"; it.startsWith("http://") -> it.replaceFirst("http://", "https://"); else -> it } }
         private fun decodeHtml(value: String) = value.replace("&amp;", "&").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">")
         private fun parseDuration(value: String): Long { val p = value.split(':').mapNotNull(String::toLongOrNull); return when (p.size) { 2 -> (p[0] * 60 + p[1]) * 1_000; 3 -> (p[0] * 3600 + p[1] * 60 + p[2]) * 1_000; else -> 0 } }
-        internal fun sortCdnCandidates(urls: List<String>): List<String> = urls.filter(String::isNotBlank).distinct().sortedBy {
-            when { it.contains("bilivideo.com") && !it.contains("mcdn") && !it.contains(":8082") -> 0; it.contains("mcdn") || it.contains(":8082") -> 2; else -> 1 }
+        internal fun buildPlayUrlParameters(
+            bvid: String,
+            cid: String,
+            anonymous: Boolean,
+            quality: StreamQuality = StreamQuality.High,
+        ): Map<String, String> = buildMap {
+            put("bvid", bvid)
+            put("cid", cid)
+            put("qn", if (quality == StreamQuality.Standard) "64" else "127")
+            put("fnval", "4048")
+            put("fnver", "0")
+            put("fourk", "1")
+            put("otype", "json")
+            if (anonymous) put("try_look", "1")
+        }
+        internal fun parseDurlUrls(data: JsonObject?): List<String> = data?.arr("durl").orEmpty().flatMap { element ->
+            val item = element.obj() ?: return@flatMap emptyList()
+            buildList {
+                item.text("url").takeIf(String::isNotBlank)?.let(::add)
+                (item.arr("backup_url") ?: item.arr("backupUrl")).orEmpty()
+                    .mapNotNullTo(this) { it.jsonPrimitive.contentOrNull }
+            }
+        }.mapNotNull(::secureUrl)
+        internal fun sortCdnCandidates(urls: List<String>): List<String> = urls.filter(String::isNotBlank).distinct().sortedBy { url ->
+            val degraded = url.contains("mcdn") || url.contains("pcdn") || url.contains("szbdyd") || url.contains(":8082")
+            when {
+                url.contains("bilivideo.com") && url.contains("mirror") && !degraded -> 0
+                (url.contains("bilivideo.com") || url.contains("akamaized.net")) && !degraded -> 1
+                degraded -> 3
+                else -> 2
+            }
         }
     }
 }
 
 internal fun parseAudioCandidates(dash: JsonObject?): List<StreamCandidate> {
-    fun parse(item: JsonObject, lossless: Boolean, label: String): StreamCandidate? {
+    fun parse(item: JsonObject, containerKind: AudioStreamKind): StreamCandidate? {
         val urls = buildList {
             item.text("baseUrl").takeIf(String::isNotBlank)?.let(::add); item.text("base_url").takeIf(String::isNotBlank)?.let(::add)
             (item.arr("backupUrl") ?: item.arr("backup_url")).orEmpty().mapNotNullTo(this) { it.jsonPrimitive.contentOrNull }
         }.distinct()
         if (urls.isEmpty()) return null
-        return StreamCandidate(urls, item.long("bandwidth").takeIf { it > 0 }, item.text("mimeType").ifBlank { item.text("mime_type") }.takeIf(String::isNotBlank), item.text("codecs").takeIf(String::isNotBlank), lossless, label)
+        val id = item.int("id").takeIf { it > 0 }
+        val codec = item.text("codecs").takeIf(String::isNotBlank)
+        val kind = when {
+            containerKind == AudioStreamKind.Lossless || id == 30251 || codec?.contains("flac", true) == true -> AudioStreamKind.Lossless
+            containerKind == AudioStreamKind.Dolby || id in setOf(30250, 30255) -> AudioStreamKind.Dolby
+            codec?.startsWith("mp4a", true) == true || id in setOf(30216, 30232, 30280) -> AudioStreamKind.Aac
+            else -> AudioStreamKind.Other
+        }
+        val name = when (kind) {
+            AudioStreamKind.Lossless -> "B站 Hi-Res / FLAC"
+            AudioStreamKind.Dolby -> "B站 Dolby"
+            AudioStreamKind.Aac -> "B站 AAC"
+            AudioStreamKind.Other -> "B站 DASH"
+        }
+        val bitrate = item.long("bandwidth").takeIf { it > 0 }
+        val label = listOfNotNull(name, id?.let { "ID $it" }, bitrate?.let { "${it / 1000} kbps" }).joinToString(" · ")
+        return StreamCandidate(
+            urls, bitrate,
+            item.text("mimeType").ifBlank { item.text("mime_type") }.takeIf(String::isNotBlank),
+            codec, kind, label, id,
+        )
     }
     return buildList {
-        dash?.arr("audio").orEmpty().mapNotNullTo(this) { it.obj()?.let { item -> parse(item, false, "B站 DASH") } }
-        dash?.obj("dolby")?.arr("audio").orEmpty().mapNotNullTo(this) { it.obj()?.let { item -> parse(item, true, "B站 Dolby") } }
-        dash?.obj("flac")?.obj("audio")?.let { parse(it, true, "B站 FLAC") }?.let(::add)
+        dash?.arr("audio").orEmpty().mapNotNullTo(this) { it.obj()?.let { item -> parse(item, AudioStreamKind.Other) } }
+        dash?.obj("dolby")?.arr("audio").orEmpty().mapNotNullTo(this) { it.obj()?.let { item -> parse(item, AudioStreamKind.Dolby) } }
+        dash?.obj("flac")?.obj("audio")?.let { parse(it, AudioStreamKind.Lossless) }?.let(::add)
     }
 }
 
 internal fun favoritePageSize(requested: Int): Int = requested.coerceIn(1, 20)
+
+internal fun bilibiliSearchData(root: JsonObject?): ProviderResult<JsonObject> {
+    val code = root?.int("code") ?: -1
+    if (code != 0) return ProviderResult.Failure(when (code) {
+        -412, -352, -509 -> ProviderFailure.RateLimited("Bilibili search is temporarily limited")
+        -101, -111, -403 -> ProviderFailure.Authentication("Bilibili search requires a valid session")
+        else -> ProviderFailure.Unavailable("Bilibili search returned code $code")
+    })
+    val data = root?.obj("data")
+        ?: return ProviderResult.Failure(ProviderFailure.Parse("Bilibili search omitted data"))
+    if (data.text("v_voucher").isNotBlank()) {
+        return ProviderResult.Failure(ProviderFailure.RateLimited("Bilibili search requires account verification"))
+    }
+    return ProviderResult.Success(data)
+}
 
 private suspend fun <T> guarded(block: suspend () -> ProviderResult<T>): ProviderResult<T> = try { block() } catch (cancelled: CancellationException) { throw cancelled } catch (error: Exception) { ProviderResult.Failure(ProviderFailure.Network(error.message)) }

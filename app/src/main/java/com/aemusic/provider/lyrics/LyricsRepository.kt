@@ -9,23 +9,35 @@ import com.aemusic.core.network.AeNetworkClient
 import com.aemusic.provider.netease.NeteaseProvider
 import com.aemusic.provider.bilibili.BilibiliProvider
 import com.aemusic.provider.kuwo.KuwoProvider
+import com.aemusic.provider.migu.MiguProvider
+import com.aemusic.provider.qq.QqMusicProvider
+import com.aemusic.provider.SearchProvider
+import com.aemusic.provider.ProviderResult
 import com.aemusic.provider.obj
 import com.aemusic.provider.arr
 import com.aemusic.provider.long
 import com.aemusic.provider.text
+import com.aemusic.provider.normalizeSearchQuery
+import com.aemusic.provider.recognizeTrackIdentity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.jsonArray
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.net.URLEncoder
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 
-enum class LyricsSource { Auto, Netease, BilibiliCc, Lrclib, Kugou, Kuwo }
+enum class LyricsSource { Auto, Netease, Qq, Migu, BilibiliCc, Lrclib, Kugou, Kuwo, Embedded, Custom }
 data class LyricsCandidate(
     val id: String,
     val title: String,
@@ -37,6 +49,7 @@ data class LyricsCandidate(
     val matchScore: Int = 0,
 )
 data class TimedLyricLine(val timeMs: Long, val text: String)
+data class LyricsSearchResult(val candidates: List<LyricsCandidate>, val failedSources: List<LyricsSource>)
 
 class LyricsRepository(
     context: Context,
@@ -45,15 +58,78 @@ class LyricsRepository(
     private val bilibili: BilibiliProvider,
     private val kuwo: KuwoProvider,
     private val library: LibraryDataRepository,
+    private val fileLyrics: suspend (Track) -> String? = { null },
+    private val fileNeteaseId: suspend (Track) -> String? = { null },
+    private val searchTrack: suspend (Track) -> Track = { it },
+    private val extraLyrics: suspend (Track, String) -> LyricsSearchResult = { _, _ -> LyricsSearchResult(emptyList(), emptyList()) },
+    private val qq: QqMusicProvider? = null,
+    private val migu: MiguProvider? = null,
 ) {
     private val preferences = context.getSharedPreferences("lyrics_preferences", Context.MODE_PRIVATE)
+    private val detailRequests = Semaphore(4)
+    private val searchCache = ConcurrentHashMap<String, CachedLyricsSearch>()
     var preferredSource: LyricsSource
         get() = runCatching { LyricsSource.valueOf(preferences.getString("source", LyricsSource.Auto.name).orEmpty()) }.getOrDefault(LyricsSource.Auto)
         set(value) = preferences.edit { putString("source", value.name) }
 
-    suspend fun saved(track: Track): LyricsCandidate? = library.lyricBinding(track)?.let { row ->
-        LyricsCandidate(row.candidateId, row.matchedTitle, row.matchedArtist, row.lyrics, runCatching { LyricsSource.valueOf(row.provider) }.getOrDefault(LyricsSource.Auto))
+    fun offsetMs(track: Track): Long = preferences.getLong(offsetKey(track), 0L).coerceIn(-60_000L, 60_000L)
+
+    fun setOffsetMs(track: Track, value: Long) {
+        preferences.edit { putLong(offsetKey(track), value.coerceIn(-60_000L, 60_000L)) }
     }
+
+    private fun offsetKey(track: Track): String = "offset:" + Base64.getUrlEncoder().withoutPadding()
+        .encodeToString("${track.sourceId.value.length}:${track.sourceId.value}${track.id.value}".toByteArray(Charsets.UTF_8))
+
+    fun exportOffsets(): Map<String, Long> = preferences.all.entries
+        .asSequence()
+        .filter { (key, value) -> key.startsWith("offset:") && value is Number }
+        .mapNotNull { (key, value) ->
+            val offset = (value as Number).toLong().coerceIn(-60_000L, 60_000L)
+            if (offset == 0L) null else key to offset
+        }
+        .take(4_000)
+        .toMap()
+
+    fun importOffsets(offsets: Map<String, Long>) {
+        if (offsets.isEmpty()) return
+        preferences.edit {
+            offsets.entries.asSequence()
+                .filter { (key, _) -> key.startsWith("offset:") && key.length <= 512 }
+                .take(4_000)
+                .forEach { (key, value) ->
+                    val clamped = value.coerceIn(-60_000L, 60_000L)
+                    if (clamped == 0L) remove(key) else putLong(key, clamped)
+                }
+        }
+    }
+
+    suspend fun saved(track: Track): LyricsCandidate? {
+        library.lyricBinding(track)?.let { row ->
+            return LyricsCandidate(row.candidateId, row.matchedTitle, row.matchedArtist, row.lyrics, runCatching { LyricsSource.valueOf(row.provider) }.getOrDefault(LyricsSource.Auto))
+        }
+        embeddedCandidate(track)?.let { return it }
+        if (preferredSource !in setOf(LyricsSource.Auto, LyricsSource.Netease)) return null
+        val exactId = fileNeteaseId(track) ?: return null
+        val text = withTimeoutOrNull(4_000) { lyricsNetworkAttempt { netease.lyrics(exactId) } }
+            ?.take(MAX_LYRICS_CHARS)?.takeIf(String::isNotBlank) ?: return null
+        val candidate = LyricsCandidate(exactId, track.title, track.artists.joinToString { it.name }, text, LyricsSource.Netease,
+            album = track.album?.title, durationMs = track.duration.milliseconds, matchScore = 100)
+        try {
+            select(track, candidate)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Preserve successfully retrieved lyrics when the local cache cannot be written.
+        }
+        return candidate
+    }
+
+    private suspend fun embeddedCandidate(track: Track): LyricsCandidate? =
+        fileLyrics(track)?.take(MAX_LYRICS_CHARS)?.takeIf(String::isNotBlank)?.let {
+            LyricsCandidate(track.id.value, track.title, track.artists.joinToString { artist -> artist.name }, it,
+                LyricsSource.Embedded, album = track.album?.title, durationMs = track.duration.milliseconds, matchScore = 100)
+        }
 
     suspend fun select(track: Track, candidate: LyricsCandidate) {
         library.saveLyricBinding(
@@ -62,37 +138,91 @@ class LyricsRepository(
         )
     }
 
-    suspend fun search(track: Track, query: String, source: LyricsSource): List<LyricsCandidate> {
-        val term = query.trim().ifBlank { track.title }
-        val artist = track.artists.firstOrNull()?.name.orEmpty()
-        val sources = if (source == LyricsSource.Auto) {
-            buildList {
-                when (track.sourceId) {
-                    NeteaseProvider.SOURCE -> add(LyricsSource.Netease)
-                    BilibiliProvider.SOURCE -> add(LyricsSource.BilibiliCc)
-                    KuwoProvider.SOURCE -> add(LyricsSource.Kuwo)
+    fun peekCachedSearch(track: Track, query: String = "", source: LyricsSource = preferredSource): LyricsSearchResult? {
+        val key = searchCacheKey(track, query, source)
+        val cached = searchCache[key] ?: return null
+        if (System.currentTimeMillis() - cached.cachedAtEpochMs >= SEARCH_CACHE_TTL_MS) {
+            searchCache.remove(key, cached)
+            return null
+        }
+        return cached.result
+    }
+
+    fun clearSearchCache() {
+        searchCache.clear()
+    }
+
+    suspend fun preloadForTrack(track: Track, source: LyricsSource = preferredSource) {
+        if (saved(track) != null || peekCachedSearch(track, "", source) != null) return
+        searchDetailed(track, "", source)
+    }
+
+    private fun searchCacheKey(track: Track, query: String, source: LyricsSource): String =
+        "${track.sourceId.value}:${track.id.value}|${normalizeSearchQuery(query)}|${source.name}"
+
+    suspend fun search(track: Track, query: String, source: LyricsSource): List<LyricsCandidate> = searchDetailed(track, query, source).candidates
+
+    suspend fun searchDetailed(track: Track, query: String, source: LyricsSource): LyricsSearchResult = coroutineScope {
+        peekCachedSearch(track, query, source)?.let { return@coroutineScope it }
+        val latest = searchTrack(track).takeIf { it.id == track.id && it.sourceId == track.sourceId && it.playbackRef == track.playbackRef } ?: track
+        val manualTerm = normalizeSearchQuery(query)
+        val rawArtist = latest.artists.firstOrNull()?.name.orEmpty()
+        val (term, artist) = if (manualTerm.isNotBlank()) {
+            val autoArtist = if (manualTerm.equals(latest.title, true)) rawArtist else ""
+            manualTerm to autoArtist
+        } else {
+            val identity = recognizeTrackIdentity(latest.title, rawArtist)
+            val cleanedTitle = normalizeSearchQuery(identity.title).ifBlank { normalizeSearchQuery(latest.title) }
+            val cleanedArtist = normalizeSearchQuery(identity.artist.ifBlank { rawArtist })
+            cleanedTitle to cleanedArtist
+        }
+        val sources = lyricsSearchSources(source, latest.sourceId == BilibiliProvider.SOURCE)
+        val responses = sources.map { selected ->
+            async {
+                var partial = false
+                val matches = try {
+                    withTimeoutOrNull(12_000L) {
+                        when (selected) {
+                            LyricsSource.Lrclib -> searchLrclib(latest, term, artist)
+                            LyricsSource.Netease -> searchNetease(latest, term, artist)
+                            LyricsSource.Qq -> searchQq(latest, term, artist)
+                            LyricsSource.Migu -> searchMigu(latest, term, artist)
+                            LyricsSource.BilibiliCc -> searchBilibiliCc(latest)
+                            LyricsSource.Kugou -> searchKugou(latest, term, artist)
+                            LyricsSource.Kuwo -> searchKuwo(latest, term, artist)
+                            LyricsSource.Auto -> emptyList()
+                            LyricsSource.Embedded -> listOfNotNull(embeddedCandidate(latest))
+                            LyricsSource.Custom -> extraLyrics(latest, term).let { result ->
+                                partial = result.failedSources.isNotEmpty()
+                                result.candidates
+                            }
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
                 }
-                add(LyricsSource.Lrclib)
-                add(LyricsSource.Kugou)
-                if (track.sourceId != KuwoProvider.SOURCE) add(LyricsSource.Kuwo)
+                Triple(selected, matches, partial)
             }
-        } else listOf(source)
-        return sources.flatMap { selected ->
-            try {
-                when (selected) {
-                    LyricsSource.Lrclib -> searchLrclib(track, term, artist)
-                    LyricsSource.Netease -> searchNetease(track, term)
-                    LyricsSource.BilibiliCc -> searchBilibiliCc(track)
-                    LyricsSource.Kugou -> searchKugou(track, term, artist)
-                    LyricsSource.Kuwo -> searchKuwo(track, term, artist)
-                    LyricsSource.Auto -> emptyList()
+        }.awaitAll()
+        val result = LyricsSearchResult(
+            candidates = responses.flatMap { it.second.orEmpty() }
+                .sortedByDescending(LyricsCandidate::matchScore)
+                .distinctBy { it.text.trim() }.take(MAX_RESULTS),
+            failedSources = responses.filter { it.second == null || it.third }.map { it.first },
+        )
+        if (result.candidates.isNotEmpty()) {
+            val now = System.currentTimeMillis()
+            if (searchCache.size >= MAX_SEARCH_CACHE_ENTRIES) {
+                searchCache.entries.removeIf { now - it.value.cachedAtEpochMs >= SEARCH_CACHE_TTL_MS }
+                if (searchCache.size >= MAX_SEARCH_CACHE_ENTRIES) {
+                    searchCache.entries.minByOrNull { it.value.cachedAtEpochMs }?.key?.let(searchCache::remove)
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                emptyList()
             }
-        }.distinctBy { it.text }.sortedByDescending(LyricsCandidate::matchScore).take(MAX_RESULTS)
+            searchCache[searchCacheKey(track, query, source)] = CachedLyricsSearch(result, now)
+        }
+        result
     }
 
     private suspend fun searchLrclib(track: Track, title: String, artist: String): List<LyricsCandidate> {
@@ -106,104 +236,178 @@ class LyricsRepository(
                 }.build().toString()
             parseLrclib(http.getJson(exactUrl, LRCLIB_HEADERS) as? JsonObject, track)
         } else null
-        if (exact != null && exact.matchScore >= AUTO_MATCH_SCORE) return listOf(exact)
-        val url = "https://lrclib.net/api/search".toHttpUrl().newBuilder()
-            .addQueryParameter("track_name", title)
-            .apply { if (artist.isNotBlank()) addQueryParameter("artist_name", artist) }
-            .build().toString()
-        val response = http.getJson(url, LRCLIB_HEADERS)
+        val url = lrclibSearchUrl(title, artist)
+        val response = lyricsNetworkAttempt { http.getJson(url, LRCLIB_HEADERS) }
+        val rows = (response as? kotlinx.serialization.json.JsonArray).orEmpty()
+        val broadRows = if (rows.isEmpty() && artist.isNotBlank()) {
+            lyricsNetworkAttempt {
+                http.getJson("https://lrclib.net/api/search".toHttpUrl().newBuilder().addQueryParameter("q", title).build().toString(), LRCLIB_HEADERS) as? kotlinx.serialization.json.JsonArray
+            }.orEmpty()
+        } else emptyList()
+        if (response == null && exact == null && broadRows.isEmpty()) error("Lyrics search unavailable")
         return withContext(Dispatchers.Default) {
-            (listOfNotNull(exact) + response.jsonArray.asSequence().take(20).mapNotNull { parseLrclib(it as? JsonObject, track) })
+            (listOfNotNull(exact) + (rows + broadRows).asSequence().take(40).mapNotNull { parseLrclib(it as? JsonObject, track) })
                 .distinctBy(LyricsCandidate::id)
-                .filter { it.matchScore >= MANUAL_MATCH_SCORE }
                 .sortedByDescending(LyricsCandidate::matchScore)
-                .take(MAX_RESULTS)
+                .take(PER_SOURCE_RESULTS)
         }
     }
 
-    private suspend fun searchNetease(track: Track, query: String): List<LyricsCandidate> {
-        val tracks = if (track.sourceId == NeteaseProvider.SOURCE && query.equals(track.title, true)) listOf(track) else netease.searchTracks(query, MAX_RESULTS)
-        return tracks.mapNotNull { match ->
-            netease.lyrics(match.id.value)?.takeIf(String::isNotBlank)?.let {
+    private suspend fun searchTracksWithFallback(
+        provider: SearchProvider,
+        title: String,
+        artist: String,
+        limit: Int,
+        exact: List<Track>,
+    ): List<Track> {
+        val primaryQuery = listOf(title, artist).filter(String::isNotBlank).joinToString(" ")
+        var searched = when (val response = provider.search(primaryQuery, limit)) {
+            is ProviderResult.Success -> response.value
+            is ProviderResult.Failure -> if (exact.isEmpty() && artist.isBlank()) error("Lyrics search unavailable") else emptyList()
+        }
+        if (searched.isEmpty() && artist.isNotBlank() && title.isNotBlank()) {
+            searched = when (val retry = provider.search(title, limit)) {
+                is ProviderResult.Success -> retry.value
+                is ProviderResult.Failure -> if (exact.isEmpty()) error("Lyrics search unavailable") else emptyList()
+            }
+        }
+        return (exact + searched).distinctBy { it.id }.take(PER_SOURCE_RESULTS)
+    }
+
+    private suspend fun searchProviderLyrics(
+        track: Track,
+        provider: SearchProvider,
+        source: LyricsSource,
+        title: String,
+        artist: String,
+        searchLimit: Int,
+        fetchLyricText: suspend (Track) -> String?,
+    ): List<LyricsCandidate> {
+        val exact = if (track.sourceId == provider.descriptor.id && title.equals(track.title, true)) listOf(track) else emptyList()
+        val matches = searchTracksWithFallback(provider, title, artist, searchLimit, exact)
+        return fetchCandidates(matches) { match ->
+            fetchLyricText(match)?.takeIf(String::isNotBlank)?.let { text ->
                 LyricsCandidate(
                     match.id.value,
                     match.title,
-                    match.artists.joinToString { artist -> artist.name },
-                    it.take(MAX_LYRICS_CHARS),
-                    LyricsSource.Netease,
+                    match.artists.joinToString { item -> item.name },
+                    text.take(MAX_LYRICS_CHARS),
+                    source,
                     album = match.album?.title,
                     durationMs = match.duration.milliseconds,
-                    matchScore = lyricsMatchScore(track, match.title, match.artists.map { artist -> artist.name }, match.album?.title, match.duration.milliseconds),
+                    matchScore = lyricsMatchScore(track, match.title, match.artists.map { item -> item.name }, match.album?.title, match.duration.milliseconds),
                 )
             }
+        }
+    }
+
+    private suspend fun searchNetease(track: Track, title: String, artist: String = ""): List<LyricsCandidate> =
+        searchProviderLyrics(track, netease, LyricsSource.Netease, title, artist, 16) { match ->
+            netease.lyrics(match.id.value)
+        }
+
+    private suspend fun searchQq(track: Track, title: String, artist: String): List<LyricsCandidate> {
+        val provider = qq ?: return emptyList()
+        return searchProviderLyrics(track, provider, LyricsSource.Qq, title, artist, 12) { match ->
+            provider.lyrics(match.id.value)
+        }
+    }
+
+    private suspend fun searchMigu(track: Track, title: String, artist: String): List<LyricsCandidate> {
+        val provider = migu ?: return emptyList()
+        return searchProviderLyrics(track, provider, LyricsSource.Migu, title, artist, 12) { match ->
+            provider.lyrics(match.id.value)
         }
     }
 
     private suspend fun searchBilibiliCc(track: Track): List<LyricsCandidate> {
         val reference = track.playbackRef as? com.aemusic.core.model.PlaybackReference.Provider ?: return emptyList()
         if (reference.sourceId != BilibiliProvider.SOURCE) return emptyList()
-        val collection = (bilibili.collection(reference.mediaId) as? com.aemusic.provider.ProviderResult.Success)?.value ?: return emptyList()
-        val cid = reference.partId ?: collection.parts.firstOrNull()?.cid ?: return emptyList()
+        val cid = reference.partId ?: (bilibili.collection(reference.mediaId) as? com.aemusic.provider.ProviderResult.Success)?.value?.parts?.firstOrNull()?.cid ?: return emptyList()
         val root = http.getJson(
             "https://api.bilibili.com/x/player/v2?bvid=${encode(reference.mediaId)}&cid=${encode(cid)}",
             mapOf("User-Agent" to DESKTOP_UA, "Referer" to "https://www.bilibili.com/video/${reference.mediaId}"),
         ).obj()
-        val subtitle = root?.obj("data")?.obj("subtitle")?.arr("subtitles")?.firstOrNull()?.obj() ?: return emptyList()
-        val url = subtitle.text("subtitle_url").let { if (it.startsWith("//")) "https:$it" else it }
-        val body = http.getJson(url, mapOf("User-Agent" to DESKTOP_UA)).obj()?.arr("body").orEmpty()
-        val lines = body.mapNotNull { item ->
-            val row = item.obj() ?: return@mapNotNull null
-            val seconds = (row["from"] as? JsonPrimitive)?.doubleOrNull ?: return@mapNotNull null
-            val text = row.text("content").takeIf(String::isNotBlank) ?: return@mapNotNull null
-            "${lrcTimestamp((seconds * 1_000).toLong())}$text"
+        val subtitles = root?.obj("data")?.obj("subtitle")?.arr("subtitles").orEmpty()
+        return fetchCandidates(subtitles.take(4)) { element ->
+            val subtitle = element.obj() ?: return@fetchCandidates null
+            val url = subtitle.text("subtitle_url").let { if (it.startsWith("//")) "https:$it" else it }
+            if (url.isBlank()) return@fetchCandidates null
+            val body = http.getJson(url, mapOf("User-Agent" to DESKTOP_UA)).obj()?.arr("body").orEmpty()
+            val lines = body.mapNotNull { item ->
+                val row = item.obj() ?: return@mapNotNull null
+                val seconds = (row["from"] as? JsonPrimitive)?.doubleOrNull ?: return@mapNotNull null
+                val text = row.text("content").takeIf(String::isNotBlank) ?: return@mapNotNull null
+                "${lrcTimestamp((seconds * 1_000).toLong())}$text"
+            }
+            if (lines.isEmpty()) return@fetchCandidates null
+            LyricsCandidate("bilibili:${reference.mediaId}:$cid:${subtitle.text("id_str")}:${subtitle.text("lan")}", track.title, track.artists.joinToString { it.name }, lines.joinToString("\n"), LyricsSource.BilibiliCc, subtitle.text("lan_doc").ifBlank { track.album?.title }, track.duration.milliseconds, 100)
         }
-        if (lines.isEmpty()) return emptyList()
-        return listOf(LyricsCandidate("bilibili:${reference.mediaId}:$cid", track.title, track.artists.joinToString { it.name }, lines.joinToString("\n"), LyricsSource.BilibiliCc, track.album?.title, track.duration.milliseconds, 100))
     }
 
     private suspend fun searchKugou(track: Track, title: String, artist: String): List<LyricsCandidate> {
         val keyword = listOf(title, artist).filter(String::isNotBlank).joinToString(" ")
-        val root = http.getJson(
-            "http://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=${encode(keyword)}",
+        var rows = http.getJson(
+            "https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=${encode(keyword)}",
             mapOf("User-Agent" to DESKTOP_UA),
-        ).obj()
-        return root?.arr("candidates").orEmpty().take(5).mapNotNull { element ->
-            val item = element.obj() ?: return@mapNotNull null
-            val id = item.text("id").takeIf(String::isNotBlank) ?: return@mapNotNull null
-            val accessKey = item.text("accesskey").takeIf(String::isNotBlank) ?: return@mapNotNull null
+        ).obj()?.arr("candidates").orEmpty()
+        if (rows.isEmpty() && artist.isNotBlank() && title.isNotBlank()) {
+            rows = http.getJson(
+                "https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=${encode(title)}",
+                mapOf("User-Agent" to DESKTOP_UA),
+            ).obj()?.arr("candidates").orEmpty()
+        }
+        return fetchCandidates(rows.take(PER_SOURCE_RESULTS)) { element ->
+            val item = element.obj() ?: return@fetchCandidates null
+            val id = item.text("id").takeIf(String::isNotBlank) ?: return@fetchCandidates null
+            val accessKey = item.text("accesskey").takeIf(String::isNotBlank) ?: return@fetchCandidates null
             val download = http.getJson(
-                "http://lyrics.kugou.com/download?ver=1&client=pc&id=${encode(id)}&accesskey=${encode(accessKey)}&fmt=lrc&charset=utf8",
+                "https://lyrics.kugou.com/download?ver=1&client=pc&id=${encode(id)}&accesskey=${encode(accessKey)}&fmt=lrc&charset=utf8",
                 mapOf("User-Agent" to DESKTOP_UA),
             ).obj()
-            val text = runCatching { Base64.getDecoder().decode(download?.text("content")).toString(Charsets.UTF_8) }.getOrNull()?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val text = runCatching { Base64.getDecoder().decode(download?.text("content")).toString(Charsets.UTF_8) }.getOrNull()?.takeIf(String::isNotBlank) ?: return@fetchCandidates null
             val candidateTitle = item.text("song").ifBlank { title }
             val candidateArtist = item.text("singer")
             val duration = item.long("duration").takeIf { it > 0 }
             val durationMs = duration?.let { if (it < 10_000) it * 1_000 else it }
-            LyricsCandidate("kugou:$id:$accessKey", candidateTitle, candidateArtist, text.take(MAX_LYRICS_CHARS), LyricsSource.Kugou, durationMs = durationMs, matchScore = lyricsMatchScore(track, candidateTitle, listOf(candidateArtist), null, durationMs))
+            LyricsCandidate("kugou:$id", candidateTitle, candidateArtist, text.take(MAX_LYRICS_CHARS), LyricsSource.Kugou, durationMs = durationMs, matchScore = lyricsMatchScore(track, candidateTitle, listOf(candidateArtist), null, durationMs))
         }
     }
 
     private suspend fun searchKuwo(track: Track, title: String, artist: String): List<LyricsCandidate> {
-        val matches = when (val result = kuwo.search(listOf(title, artist).filter(String::isNotBlank).joinToString(" "), 3)) {
+        val exact = if (track.sourceId == KuwoProvider.SOURCE && title.equals(track.title, true)) listOf(track) else emptyList()
+        val keyword = listOf(title, artist).filter(String::isNotBlank).joinToString(" ")
+        var searched = when (val result = kuwo.search(keyword, PER_SOURCE_RESULTS)) {
             is com.aemusic.provider.ProviderResult.Success -> result.value
-            is com.aemusic.provider.ProviderResult.Failure -> emptyList()
+            is com.aemusic.provider.ProviderResult.Failure -> if (exact.isEmpty() && artist.isBlank()) error("Lyrics search unavailable") else emptyList()
         }
-        return matches.mapNotNull { match ->
-            val root = http.getJson("http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${encode(match.id.value)}", mapOf("User-Agent" to DESKTOP_UA)).obj()
+        if (searched.isEmpty() && artist.isNotBlank() && title.isNotBlank()) {
+            searched = when (val retry = kuwo.search(title, PER_SOURCE_RESULTS)) {
+                is com.aemusic.provider.ProviderResult.Success -> retry.value
+                is com.aemusic.provider.ProviderResult.Failure -> if (exact.isEmpty()) error("Lyrics search unavailable") else emptyList()
+            }
+        }
+        return fetchCandidates((exact + searched).distinctBy { it.id }.take(PER_SOURCE_RESULTS)) { match ->
+            val root = http.getJson("https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${encode(match.id.value)}", mapOf("User-Agent" to DESKTOP_UA)).obj()
             val rows = root?.obj("data")?.arr("lrclist").orEmpty()
             val text = rows.mapNotNull { element ->
                 val row = element.obj() ?: return@mapNotNull null
                 val seconds = (row["time"] as? JsonPrimitive)?.doubleOrNull ?: return@mapNotNull null
                 row.text("lineLyric").takeIf(String::isNotBlank)?.let { "${lrcTimestamp((seconds * 1_000).toLong())}$it" }
-            }.joinToString("\n").takeIf(String::isNotBlank) ?: return@mapNotNull null
+            }.joinToString("\n").takeIf(String::isNotBlank) ?: return@fetchCandidates null
             LyricsCandidate(match.id.value, match.title, match.artists.joinToString { it.name }, text.take(MAX_LYRICS_CHARS), LyricsSource.Kuwo, match.album?.title, match.duration.milliseconds, lyricsMatchScore(track, match.title, match.artists.map { it.name }, match.album?.title, match.duration.milliseconds))
         }
     }
 
+    private suspend fun <T> fetchCandidates(items: List<T>, fetch: suspend (T) -> LyricsCandidate?): List<LyricsCandidate> = coroutineScope {
+        items.map { item ->
+            async { detailRequests.withPermit { withTimeoutOrNull(4_000L) { lyricsNetworkAttempt { fetch(item) } } } }
+        }.awaitAll().filterNotNull()
+    }
+
     private fun parseLrclib(item: JsonObject?, track: Track): LyricsCandidate? {
         item ?: return null
-        val lyrics = (item["syncedLyrics"] as? JsonPrimitive)?.contentOrNull
+        val lyrics = (item["syncedLyrics"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
             ?: (item["plainLyrics"] as? JsonPrimitive)?.contentOrNull
         if (lyrics.isNullOrBlank()) return null
         val title = item.text("trackName")
@@ -218,11 +422,17 @@ class LyricsRepository(
         )
     }
 
+    private data class CachedLyricsSearch(
+        val result: LyricsSearchResult,
+        val cachedAtEpochMs: Long,
+    )
+
     private companion object {
-        const val MAX_RESULTS = 5
+        const val MAX_RESULTS = 32
+        const val PER_SOURCE_RESULTS = 8
         const val MAX_LYRICS_CHARS = 200_000
-        const val AUTO_MATCH_SCORE = 85
-        const val MANUAL_MATCH_SCORE = 45
+        const val SEARCH_CACHE_TTL_MS = 10 * 60_000L
+        const val MAX_SEARCH_CACHE_ENTRIES = 64
         val LRCLIB_HEADERS = mapOf("User-Agent" to "AeMusic/0.1 (lyrics search; local application)")
         const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
     }
@@ -231,19 +441,64 @@ class LyricsRepository(
 private fun encode(value: String) = URLEncoder.encode(value, Charsets.UTF_8.name())
 private fun lrcTimestamp(milliseconds: Long): String = "[%02d:%02d.%03d]".format(milliseconds / 60_000, milliseconds / 1_000 % 60, milliseconds % 1_000)
 
-private val timeTag = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?]")
+private val timeTag = Regex("\\[(\\d{1,3}):([0-5]\\d)(?:[.:](\\d{1,3}))?]")
+private val enhancedTimeTag = Regex("<\\d{1,3}:[0-5]\\d(?:[.:]\\d{1,3})?>")
+private val offsetTag = Regex("\\[offset:([+-]?\\d+)]", RegexOption.IGNORE_CASE)
 
-fun parseTimedLyrics(value: String): List<TimedLyricLine> = value.lineSequence().flatMap { rawLine ->
-    val matches = timeTag.findAll(rawLine).toList()
-    val text = rawLine.replace(timeTag, "").trim()
-    if (matches.isEmpty() || text.isBlank()) emptySequence() else matches.asSequence().map { match ->
-        val minutes = match.groupValues[1].toLongOrNull() ?: 0L
-        val seconds = match.groupValues[2].toLongOrNull() ?: 0L
-        val fraction = match.groupValues[3]
-        val millis = when (fraction.length) { 1 -> fraction.toLongOrNull()?.times(100); 2 -> fraction.toLongOrNull()?.times(10); 3 -> fraction.toLongOrNull(); else -> 0L } ?: 0L
-        TimedLyricLine((minutes * 60 + seconds) * 1_000 + millis, text)
+fun parseTimedLyrics(value: String): List<TimedLyricLine> {
+    val metadataOffset = offsetTag.findAll(value).lastOrNull()?.groupValues?.get(1)?.toLongOrNull()?.coerceIn(-600_000L, 600_000L) ?: 0L
+    return value.lineSequence().flatMap { rawLine ->
+        val matches = timeTag.findAll(rawLine).toList()
+        val text = rawLine.replace(timeTag, "").replace(enhancedTimeTag, "").trim()
+        matches.asSequence().map { match ->
+            val minutes = match.groupValues[1].toLong()
+            val seconds = match.groupValues[2].toLong()
+            val millis = match.groupValues[3].padEnd(3, '0').toLongOrNull() ?: 0L
+            TimedLyricLine(((minutes * 60 + seconds) * 1_000 + millis - metadataOffset).coerceAtLeast(0L), text)
+        }
+    }.groupBy(TimedLyricLine::timeMs).map { (time, lines) ->
+        TimedLyricLine(time, lines.map(TimedLyricLine::text).distinct().filter(String::isNotBlank).joinToString("\n"))
+    }.sortedBy(TimedLyricLine::timeMs)
+}
+
+internal fun lyricsSearchSources(source: LyricsSource, isBilibili: Boolean): List<LyricsSource> =
+    if (source != LyricsSource.Auto) listOf(source) else buildList {
+        if (isBilibili) add(LyricsSource.BilibiliCc)
+        addAll(
+            listOf(
+                LyricsSource.Netease,
+                LyricsSource.Qq,
+                LyricsSource.Migu,
+                LyricsSource.Lrclib,
+                LyricsSource.Kugou,
+                LyricsSource.Kuwo,
+                LyricsSource.Custom,
+            ),
+        )
     }
-}.distinctBy { it.timeMs to it.text }.sortedBy(TimedLyricLine::timeMs).toList()
+
+internal fun lrclibSearchUrl(query: String, artist: String): String =
+    "https://lrclib.net/api/search".toHttpUrl().newBuilder().apply {
+        if (artist.isBlank()) addQueryParameter("q", query)
+        else {
+            addQueryParameter("track_name", query)
+            addQueryParameter("artist_name", artist)
+        }
+    }.build().toString()
+
+fun activeLyricIndex(lines: List<TimedLyricLine>, positionMs: Long, offsetMs: Long = 0L): Int {
+    val time = positionMs - offsetMs.coerceIn(-60_000L, 60_000L)
+    var low = 0
+    var high = lines.lastIndex
+    while (low <= high) {
+        val middle = low + (high - low) / 2
+        if (lines[middle].timeMs <= time) low = middle + 1 else high = middle - 1
+    }
+    return high
+}
+
+fun lyricSeekPosition(timeMs: Long, offsetMs: Long, durationMs: Long): Long =
+    (timeMs + offsetMs.coerceIn(-60_000L, 60_000L)).coerceIn(0L, durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE)
 
 internal fun lyricsMatchScore(
     track: Track,

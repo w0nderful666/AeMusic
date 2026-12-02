@@ -36,3 +36,9 @@
     *;
 }
 
+# Room3 & Media3 R8 safeguards for older ART runtimes
+-keep class * extends androidx.room3.RoomDatabase { *; }
+-keep class com.aemusic.core.database.*_Impl { *; }
+-keepclassmembers class * extends androidx.media3.common.Player$Listener { *; }
+-dontwarn android.app.ForegroundServiceStartNotAllowedException
+

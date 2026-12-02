@@ -10,6 +10,8 @@ internal enum class SettingsPage {
     Appearance,
     CloudSync,
     Backup,
+    Updates,
+    TrackOrganization,
 }
 
 internal fun SettingsPage.parent(fourTabs: Boolean): SettingsPage? = when (this) {

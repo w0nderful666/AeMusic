@@ -1,14 +1,15 @@
 package com.aemusic.feature.common
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
-import androidx.compose.ui.graphics.Color
 import com.aemusic.core.model.ArtworkRef
 import com.aemusic.design.theme.ArtworkPaletteStore
+import com.aemusic.design.theme.ArtworkSwatches
 
 @Composable
-fun rememberArtworkColors(store: ArtworkPaletteStore, artwork: ArtworkRef?, fallback: List<Color>): List<Color> {
-    val colors by produceState(initialValue = fallback, artwork, fallback) { value = artwork?.let { store.colors(it) } ?: fallback }
-    return colors
+fun rememberArtworkSwatches(store: ArtworkPaletteStore, artwork: ArtworkRef?): ArtworkSwatches? = key(store, artwork) {
+    produceState(initialValue = store.cached(artwork)) {
+        value = artwork?.let { store.swatches(it) }
+    }.value
 }

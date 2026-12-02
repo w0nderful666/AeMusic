@@ -152,8 +152,14 @@ interface LibraryDataDao {
     @Query("SELECT * FROM play_history WHERE sourceId = :sourceId AND trackId = :trackId")
     suspend fun history(sourceId: String, trackId: String): PlayHistoryEntity?
 
+    @Query("SELECT * FROM play_history ORDER BY lastPlayedAtEpochMs DESC")
+    suspend fun allPlayHistory(): List<PlayHistoryEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putHistory(entity: PlayHistoryEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putPlayHistories(entities: List<PlayHistoryEntity>)
 
     @Query("SELECT * FROM play_history ORDER BY lastPlayedAtEpochMs DESC LIMIT :limit")
     fun recent(limit: Int): Flow<List<PlayHistoryEntity>>
@@ -166,6 +172,14 @@ interface LibraryDataDao {
 
     @Query("SELECT * FROM playback_queue WHERE sessionId = 1 ORDER BY queueIndex")
     suspend fun playbackQueue(): List<PlaybackQueueEntity>
+
+    @Query("""
+        SELECT track_snapshots.* FROM playback_queue
+        JOIN track_snapshots ON track_snapshots.sourceId = playback_queue.sourceId
+            AND track_snapshots.trackId = playback_queue.trackId
+        WHERE playback_queue.sessionId = 1 ORDER BY playback_queue.queueIndex
+    """)
+    suspend fun playbackQueueTrackSnapshots(): List<TrackSnapshotEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putPlaybackSession(entity: PlaybackSessionEntity)
@@ -189,7 +203,7 @@ interface LibraryDataDao {
         queue: List<PlaybackQueueEntity>,
         snapshots: List<TrackSnapshotEntity>,
     ) {
-        snapshots.forEach { putTrackSnapshot(it) }
+        putTrackSnapshots(snapshots)
         replacePlaybackSession(session, queue)
     }
 
@@ -258,6 +272,6 @@ abstract class AeMusicDatabase : RoomDatabase() {
         fun create(context: Context): AeMusicDatabase = Room.databaseBuilder<AeMusicDatabase>(
             context = context.applicationContext,
             name = "aemusic.db",
-        ).build()
+        ).fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true).build()
     }
 }

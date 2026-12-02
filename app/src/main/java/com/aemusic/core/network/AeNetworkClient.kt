@@ -4,8 +4,10 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Response
@@ -26,11 +28,16 @@ class AeNetworkClient {
         Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build(),
     ) { response ->
         if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-        response.body.string().also { if (it.length > MAX_JSON_CHARS) throw IOException("Response too large") }
+        response.body.readTextWithinLimit(MAX_JSON_CHARS)
     }
 
     suspend fun postFormJson(url: String, fields: Map<String, String>, headers: Map<String, String> = emptyMap()): JsonElement {
         val body = FormBody.Builder().apply { fields.forEach { (k, v) -> add(k, v) } }.build()
+        return execute(Request.Builder().url(url).post(body).apply { headers.forEach { (k, v) -> header(k, v) } }.build())
+    }
+
+    suspend fun postJson(url: String, jsonBody: String, headers: Map<String, String> = emptyMap()): JsonElement {
+        val body = jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType())
         return execute(Request.Builder().url(url).post(body).apply { headers.forEach { (k, v) -> header(k, v) } }.build())
     }
 
@@ -42,8 +49,7 @@ class AeNetworkClient {
         val body = FormBody.Builder().apply { fields.forEach { (k, v) -> add(k, v) } }.build()
         return await(Request.Builder().url(url).post(body).apply { headers.forEach { (k, v) -> header(k, v) } }.build()) { response ->
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-            val text = response.body.string()
-            if (text.length > MAX_JSON_CHARS) throw IOException("Response too large")
+            val text = response.body.readTextWithinLimit(MAX_JSON_CHARS)
             NetworkJsonResponse(json.parseToJsonElement(text), response.headers.values("Set-Cookie"))
         }
     }
@@ -56,8 +62,7 @@ class AeNetworkClient {
         val body = FormBody.Builder().apply { fields.forEach { (k, v) -> add(k, v) } }.build()
         return await(Request.Builder().url(url).post(body).apply { headers.forEach { (k, v) -> header(k, v) } }.build()) { response ->
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-            val bytes = response.body.bytes()
-            if (bytes.size > MAX_JSON_BYTES) throw IOException("Response too large")
+            val bytes = response.body.readBytesWithinLimit(MAX_JSON_BYTES)
             NetworkBytesResponse(bytes, response.headers.values("Set-Cookie"))
         }
     }
@@ -82,8 +87,7 @@ class AeNetworkClient {
 
     private suspend fun execute(request: Request): JsonElement = await(request) { response ->
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-            val body = response.body.string()
-            if (body.length > MAX_JSON_CHARS) throw IOException("Response too large")
+            val body = response.body.readTextWithinLimit(MAX_JSON_CHARS)
             json.parseToJsonElement(body)
     }
 

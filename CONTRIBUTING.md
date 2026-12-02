@@ -110,10 +110,29 @@ Provider 属于实验性兼容功能。提交新的第三方来源时：
 
 ## ✅ Pull Request 检查项
 
+### 版本与成品命名
+
+应用版本只在`app/build.gradle.kts`的`defaultConfig`声明：`versionName`使用`主.次.修订-preview.序号`，正式版去掉预览后缀；每次交付新版本时单调增加`versionCode`。例如`0.2.0-preview.1` / `5`，下一个预览为`0.2.0-preview.2` / `6`；新增功能提升次版本，修复提升修订版本。
+
+Debug/Internal分别追加`.debug`/`.internal`，保持原包名和签名体系。APK通过AGP公开Variant API自动命名为`AeMusic-v<完整versionName>-vc<versionCode>.apk`，例如`AeMusic-v0.2.0-preview.1.internal-vc5.apk`。CI读取实际APK文件名作为上传名称，避免重复硬编码版本。交付前核对Manifest版本、签名和SHA256，并同步成品说明；历史日志和上游基线版本保留原值。
+
+### 增量开发流程
+
+1. 在独立分支记录原始提交及验证基线，先确认问题和可复现边界。
+2. 优先复用 Android、Compose、Media3、Room 和现有 Provider 契约。新增模块或依赖前，说明现有边界为何不足及维护成本。
+3. 每次改动围绕明确职责；UI 负责展示与交互，异步聚合和持久化策略放在可独立验证的代码中。
+4. 取消必须传播，过期数据必须失效，后台任务不得持有或延迟读取要求主线程访问的 Player 状态。
+5. 补充实际行为回归测试，覆盖涉及的失败、超时、取消和旧请求回写边界；运行下面的质量检查后复审 diff，记录尚未做的设备验收。
+
+GitHub Actions 先执行单元测试与 lint，通过后再构建 Debug / Internal APK。不要用关闭 lint、增加全局忽略或删除失败测试来绕过检查。
+
+依赖版本固定为已验证的组合。`app/lint.xml` 只把三类版本升级通知设为 `informational`，保留报告可见性；正确性、安全性和 API 兼容性检查仍严格阻断，`warningsAsErrors` 保持开启。依赖升级应单独审查兼容性、变更记录与验证结果。
+
 提交 PR 前请尽量完成：
 
 ```bash
 ./gradlew testDebugUnitTest
+./gradlew lintDebug
 ./gradlew assembleDebug
 ./gradlew assembleInternal
 ```

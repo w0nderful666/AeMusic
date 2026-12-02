@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.lang.ref.WeakReference
 import java.util.UUID
 
 data class TrackKey(val sourceId: String, val trackId: String)
@@ -19,6 +20,7 @@ data class LocalPlaylist(
     val id: String,
     val name: String,
     val trackKeys: List<TrackKey>,
+    val trackAddedAtMs: Map<TrackKey, Long> = emptyMap(),
 ) {
     val coverKey: TrackKey? get() = trackKeys.firstOrNull()
 }
@@ -26,9 +28,13 @@ data class LocalPlaylist(
 class LibraryDataRepository(private val dao: LibraryDataDao) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val playbackSessionMutex = Mutex()
+    private var persistedQueue: WeakReference<List<Track>>? = null
     val favoriteKeys: StateFlow<Set<TrackKey>> = dao.favorites()
         .map { rows -> rows.mapTo(mutableSetOf()) { TrackKey(it.sourceId, it.trackId) } }
         .stateIn(scope, SharingStarted.Eagerly, emptySet())
+    val favoriteAddedAtMs: StateFlow<Map<TrackKey, Long>> = dao.favorites()
+        .map { rows -> rows.associate { TrackKey(it.sourceId, it.trackId) to it.addedAtEpochMs } }
+        .stateIn(scope, SharingStarted.Eagerly, emptyMap())
     val recentKeys: StateFlow<List<TrackKey>> = dao.recent(50)
         .map { rows -> rows.map { TrackKey(it.sourceId, it.trackId) } }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
@@ -43,15 +49,21 @@ class LibraryDataRepository(private val dao: LibraryDataDao) {
     val playlists: StateFlow<List<LocalPlaylist>> = combine(dao.playlists(), dao.playlistTracks()) { lists, members ->
         val byPlaylist = members.groupBy(LocalPlaylistTrackEntity::playlistId)
         lists.map { list ->
+            val rows = byPlaylist[list.id].orEmpty()
             LocalPlaylist(
                 id = list.id,
                 name = list.name,
-                trackKeys = byPlaylist[list.id].orEmpty().map { TrackKey(it.sourceId, it.trackId) },
+                trackKeys = rows.map { TrackKey(it.sourceId, it.trackId) },
+                trackAddedAtMs = rows.associate { TrackKey(it.sourceId, it.trackId) to it.addedAtEpochMs },
             )
         }
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     fun isFavorite(track: Track): Boolean = track.key() in favoriteKeys.value
+
+    suspend fun rememberMetadata(track: Track) = withContext(Dispatchers.IO) {
+        dao.putTrackSnapshot(track.toSnapshot())
+    }
 
     suspend fun toggleFavorite(track: Track) = withContext(Dispatchers.IO) {
         if (isFavorite(track)) dao.removeFavorite(track.sourceId.value, track.id.value)
@@ -71,7 +83,8 @@ class LibraryDataRepository(private val dao: LibraryDataDao) {
         StoredPlaybackSession(session, dao.playbackQueue())
     }
 
-    suspend fun savePlaybackSession(
+    /** PlaybackConnection owns this queue and replaces its list on structural or metadata changes. */
+    internal suspend fun savePlaybackSession(
         queue: List<Track>,
         currentIndex: Int,
         positionMs: Long,
@@ -80,20 +93,26 @@ class LibraryDataRepository(private val dao: LibraryDataDao) {
     ) = withContext(Dispatchers.IO) {
         val current = queue.getOrNull(currentIndex) ?: return@withContext
         playbackSessionMutex.withLock {
-            dao.replacePlaybackSessionWithSnapshots(
-                PlaybackSessionEntity(
-                    currentSourceId = current.sourceId.value,
-                    currentTrackId = current.id.value,
-                    positionMs = positionMs.coerceAtLeast(0),
-                    shuffleEnabled = shuffleEnabled,
-                    repeatMode = repeatMode,
-                    updatedAtEpochMs = System.currentTimeMillis(),
-                ),
-                queue.mapIndexed { index, track ->
-                    PlaybackQueueEntity(queueIndex = index, sourceId = track.sourceId.value, trackId = track.id.value)
-                },
-                queue.map { it.toSnapshot() },
+            val session = PlaybackSessionEntity(
+                currentSourceId = current.sourceId.value,
+                currentTrackId = current.id.value,
+                positionMs = positionMs.coerceAtLeast(0),
+                shuffleEnabled = shuffleEnabled,
+                repeatMode = repeatMode,
+                updatedAtEpochMs = System.currentTimeMillis(),
             )
+            if (persistedQueue?.get() === queue) {
+                dao.putPlaybackSession(session)
+            } else {
+                dao.replacePlaybackSessionWithSnapshots(
+                    session,
+                    queue.mapIndexed { index, track ->
+                        PlaybackQueueEntity(queueIndex = index, sourceId = track.sourceId.value, trackId = track.id.value)
+                    },
+                    queue.map { it.toSnapshot() },
+                )
+                persistedQueue = WeakReference(queue)
+            }
         }
     }
 
@@ -132,15 +151,12 @@ class LibraryDataRepository(private val dao: LibraryDataDao) {
     }
 
     suspend fun restorePlaybackSessionWithTracks(): Pair<StoredPlaybackSession, List<Track>>? = withContext(Dispatchers.IO) {
-        val session = dao.playbackSession() ?: return@withContext null
-        val queueEntities = dao.playbackQueue()
-        if (queueEntities.isEmpty()) return@withContext null
-        val snapshots = dao.allTrackSnapshots().associateBy { TrackKey(it.sourceId, it.trackId) }
-        val tracks = queueEntities.mapNotNull { q ->
-            snapshots[TrackKey(q.sourceId, q.trackId)]?.toTrack()
+        playbackSessionMutex.withLock {
+            val session = dao.playbackSession() ?: return@withLock null
+            val tracks = dao.playbackQueueTrackSnapshots().mapNotNull(TrackSnapshotEntity::toTrack)
+            if (tracks.isEmpty()) return@withLock null
+            StoredPlaybackSession(session, dao.playbackQueue()) to tracks
         }
-        if (tracks.isEmpty()) return@withContext null
-        StoredPlaybackSession(session, queueEntities) to tracks
     }
 
     suspend fun allFavorites(): List<FavoriteTrackEntity> = withContext(Dispatchers.IO) { dao.allFavorites() }
@@ -148,6 +164,47 @@ class LibraryDataRepository(private val dao: LibraryDataDao) {
     suspend fun allPlaylistTracks(): List<LocalPlaylistTrackEntity> = withContext(Dispatchers.IO) { dao.allPlaylistTracks() }
     suspend fun allTrackSnapshots(): List<TrackSnapshotEntity> = withContext(Dispatchers.IO) { dao.allTrackSnapshots() }
     suspend fun allLyricBindings(): List<LyricBindingEntity> = withContext(Dispatchers.IO) { dao.allLyricBindings() }
+    suspend fun allPlayHistory(): List<PlayHistoryEntity> = withContext(Dispatchers.IO) { dao.allPlayHistory() }
+
+    suspend fun createPlaylistWithTracks(name: String, tracks: List<Track>): String = withContext(Dispatchers.IO) {
+        val playlistId = createPlaylist(name)
+        val distinct = tracks.distinctBy { it.key() }
+        if (distinct.isNotEmpty()) {
+            val baseMs = System.currentTimeMillis()
+            val snapshots = distinct.mapIndexed { index, track -> track.toSnapshot(baseMs - index) }
+            val entries = distinct.mapIndexed { index, track ->
+                LocalPlaylistTrackEntity(
+                    playlistId = playlistId,
+                    sourceId = track.sourceId.value,
+                    trackId = track.id.value,
+                    // DAO queries addedAtEpochMs DESC, so descending timestamps keep original display order.
+                    addedAtEpochMs = baseMs - index,
+                )
+            }
+            dao.putTrackSnapshots(snapshots)
+            dao.putPlaylistTracks(entries)
+            dao.touchPlaylist(playlistId, baseMs)
+        }
+        playlistId
+    }
+
+    suspend fun restorePlayHistory(incoming: List<PlayHistoryEntity>) = withContext(Dispatchers.IO) {
+        if (incoming.isEmpty()) return@withContext
+        val existingByKey = dao.allPlayHistory().associateBy { TrackKey(it.sourceId, it.trackId) }
+        val merged = incoming
+            .filter { it.sourceId.isNotBlank() && it.trackId.isNotBlank() && it.playCount > 0L }
+            .map { row ->
+                val current = existingByKey[TrackKey(row.sourceId, row.trackId)]
+                if (current == null) row
+                else PlayHistoryEntity(
+                    sourceId = row.sourceId,
+                    trackId = row.trackId,
+                    lastPlayedAtEpochMs = maxOf(current.lastPlayedAtEpochMs, row.lastPlayedAtEpochMs),
+                    playCount = maxOf(current.playCount, row.playCount),
+                )
+            }
+        if (merged.isNotEmpty()) dao.putPlayHistories(merged)
+    }
 
     suspend fun restoreBackup(
         snapshots: List<TrackSnapshotEntity>,

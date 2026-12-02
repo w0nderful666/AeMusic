@@ -1,25 +1,100 @@
 package com.aemusic.feature.settings
 
+import com.aemusic.design.component.horizontalScrollBoundary
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.aemusic.design.component.AeArtwork
 import com.aemusic.design.component.AeSurface
 import com.aemusic.design.component.AeSurfaceRole
 import com.aemusic.design.effect.AeGlassSpec
 import com.aemusic.design.icon.AeIcons
 import com.aemusic.design.theme.AeSpacing
+import com.aemusic.design.theme.AeVisualStyle
 import com.aemusic.design.theme.LocalAeCanvasPalette
 import com.aemusic.design.theme.LocalAeGlassSpec
+import com.aemusic.design.theme.LocalAeVisualStyle
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private data class GlassPreset(
+    val englishName: String,
+    val chineseName: String,
+    val spec: AeGlassSpec,
+)
+
+private val GlassPresets = listOf(
+    GlassPreset(
+        englishName = "Fluid Sheen (Default)",
+        chineseName = "水膜流光 (推荐)",
+        spec = AeGlassSpec.Default,
+    ),
+    GlassPreset(
+        englishName = "Ice Crystal",
+        chineseName = "冰晶高透",
+        spec = AeGlassSpec(
+            enabled = true,
+            surfaceOpacity = 0.58f,
+            tintStrength = 0.05f,
+            waterFilmStrength = 0.30f,
+            refractionStrength = 0.85f,
+            borderWidthDp = 1.6f,
+            shadowElevationDp = 4f,
+        ),
+    ),
+    GlassPreset(
+        englishName = "Atelier Frosted",
+        chineseName = "磨砂柔光",
+        spec = AeGlassSpec(
+            enabled = true,
+            surfaceOpacity = 0.86f,
+            tintStrength = 0.10f,
+            waterFilmStrength = 0.20f,
+            refractionStrength = 0.35f,
+            borderWidthDp = 0.8f,
+            shadowElevationDp = 8f,
+        ),
+    ),
+)
+
+private fun AeGlassSpec.matchesPreset(target: AeGlassSpec): Boolean =
+    enabled == target.enabled &&
+        abs(surfaceOpacity - target.surfaceOpacity) < 0.015f &&
+        abs(waterFilmStrength - target.waterFilmStrength) < 0.015f &&
+        abs(refractionStrength - target.refractionStrength) < 0.015f &&
+        abs(tintStrength - target.tintStrength) < 0.015f &&
+        abs(borderWidthDp - target.borderWidthDp) < 0.08f &&
+        abs(shadowElevationDp - target.shadowElevationDp) < 0.5f
 
 @Composable
 fun GlassSettingsScreen(
@@ -27,88 +102,56 @@ fun GlassSettingsScreen(
     preferences: AppUiPreferences,
     onBack: () -> Unit,
     onGlassUpdated: (AeGlassSpec) -> Unit,
-    onArtworkBackgroundUpdated: (Boolean) -> Unit,
-    onColorStrengthUpdated: (Float) -> Unit,
 ) {
-    var glassEnabled by remember { mutableStateOf(preferences.glassEnabled) }
-    var blurRadius by remember { mutableFloatStateOf(preferences.glassBlurRadius) }
-    var clarity by remember { mutableFloatStateOf(preferences.glassClarity) }
-    var tintStrength by remember { mutableFloatStateOf(preferences.glassTintStrength) }
-    var waterFilm by remember { mutableFloatStateOf(preferences.glassWaterFilm) }
-    var refraction by remember { mutableFloatStateOf(preferences.glassRefractionStrength) }
-    var borderWidth by remember { mutableFloatStateOf(preferences.glassBorderWidth) }
-    var shadowElevation by remember { mutableFloatStateOf(preferences.glassShadowElevation) }
+    var liveSpec by remember(preferences) { mutableStateOf(preferences.glassSpec) }
+    val glassEnabled = liveSpec.enabled
+    val opacity = liveSpec.surfaceOpacity
+    val tintStrength = liveSpec.tintStrength
+    val waterFilm = liveSpec.waterFilmStrength
+    val refraction = liveSpec.refractionStrength
+    val borderWidth = liveSpec.borderWidthDp
+    val edgeDepth = liveSpec.shadowElevationDp
 
-    var artworkBackground by remember { mutableStateOf(preferences.artworkBackground) }
-    var colorStrength by remember { mutableFloatStateOf(preferences.colorStrength) }
-
-    fun notifySpecChanged() {
-        val spec = AeGlassSpec(
-            enabled = glassEnabled,
-            blurRadiusDp = blurRadius,
-            surfaceOpacity = clarity,
-            tintStrength = tintStrength,
-            waterFilmStrength = waterFilm,
-            refractionStrength = refraction,
-            borderWidthDp = borderWidth,
-            shadowElevationDp = shadowElevation,
-        ).normalized()
-        onGlassUpdated(spec)
+    fun applySpec(spec: AeGlassSpec) {
+        // Keep the legacy blur field in round-trips through older versions and backups.
+        val normalized = spec.copy(blurRadiusDp = liveSpec.blurRadiusDp).normalized()
+        liveSpec = normalized
+        preferences.glassSpec = normalized
+        onGlassUpdated(normalized)
     }
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background,
-    ) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        SettingsSubpageHeader(
+            title = localized("Glass Material", "液态玻璃材质"),
+            onBack = onBack,
+        )
         LazyColumn(
             contentPadding = PaddingValues(
                 start = AeSpacing.md,
-                top = padding.calculateTopPadding() + 16.dp,
+                top = AeSpacing.xs,
                 end = AeSpacing.md,
-                bottom = padding.calculateBottomPadding() + AeSpacing.lg,
+                bottom = padding.calculateBottomPadding() + AeSpacing.xl,
             ),
             verticalArrangement = Arrangement.spacedBy(AeSpacing.lg),
         ) {
-            item {
-                Row(
-                    modifier = Modifier.statusBarsPadding().fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
+            stickyHeader(key = "glass-preview") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.background)
+                        .padding(bottom = AeSpacing.xs),
+                    verticalArrangement = Arrangement.spacedBy(AeSpacing.xs),
                 ) {
-                    IconButton(onClick = onBack) {
-                        Icon(AeIcons.Down, localized("Back", "返回"))
-                    }
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            localized("Liquid Glass & Material", "液态玻璃与视觉定制"),
-                            style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            localized(
-                                "Tune blur, refraction, water-film, and material hierarchy",
-                                "定制液态玻璃模糊、折射反光、水膜流动感与材质层级",
-                            ),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
-            }
-
-            // 1. 实时预览区
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(AeSpacing.xs)) {
                     Text(
-                        localized("Realtime Preview", "材质实时预览"),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary,
+                        localized("Live preview", "实时效果预览"),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     val previewPalette = LocalAeCanvasPalette.current
                     val previewBgStops = if (previewPalette.backgroundStops.size >= 3) {
                         listOf(
                             previewPalette.backgroundStops[0],
-                            MaterialTheme.colorScheme.primary.copy(alpha = 0.65f),
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.56f),
                             previewPalette.backgroundStops[1],
                         )
                     } else {
@@ -122,50 +165,63 @@ fun GlassSettingsScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(140.dp)
-                            .background(Brush.horizontalGradient(previewBgStops), shape = MaterialTheme.shapes.extraLarge)
-                            .padding(AeSpacing.md),
+                            .clip(MaterialTheme.shapes.extraLarge)
+                            .background(Brush.horizontalGradient(previewBgStops))
+                            .padding(horizontal = AeSpacing.md, vertical = 22.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         CompositionLocalProvider(
-                            LocalAeGlassSpec provides AeGlassSpec(
-                                enabled = glassEnabled,
-                                blurRadiusDp = blurRadius,
-                                surfaceOpacity = clarity,
-                                tintStrength = tintStrength,
-                                waterFilmStrength = waterFilm,
-                                refractionStrength = refraction,
-                            ).normalized(),
+                            LocalAeVisualStyle provides if (liveSpec.enabled) AeVisualStyle.GLASS else AeVisualStyle.MATERIAL,
+                            LocalAeGlassSpec provides liveSpec,
                         ) {
                             AeSurface(
                                 role = AeSurfaceRole.Floating,
-                                modifier = Modifier
-                                    .fillMaxWidth(0.92f)
-                                    .height(84.dp),
+                                modifier = Modifier.fillMaxWidth(),
                                 shape = MaterialTheme.shapes.extraLarge,
                             ) {
                                 Row(
-                                    modifier = Modifier.fillMaxSize().padding(horizontal = AeSpacing.md),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(AeSpacing.sm),
                                 ) {
-                                    Icon(
-                                        AeIcons.Music,
+                                    AeArtwork(
+                                        painter = null,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(28.dp),
+                                        fallbackKey = "glass-preview-sleeve",
+                                        shape = MaterialTheme.shapes.small,
+                                        modifier = Modifier.size(44.dp),
                                     )
-                                    Column(Modifier.weight(1f)) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(
-                                            if (glassEnabled) localized("Liquid Glass Active", "液态玻璃生效中") else localized("Material Flat Surface", "Material 纯色表面"),
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
+                                            text = if (liveSpec.enabled) {
+                                                localized("Before the Rain Stops", "雨停以前")
+                                            } else {
+                                                localized("Pure Material surface", "纯净 Material 表面")
+                                            },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                         Text(
-                                            localized("Edge refraction & fluid sheen preview", "边缘折射与水膜微光实时呈现"),
+                                            text = localized(
+                                                "Opacity ${(liveSpec.surfaceOpacity * 100f).roundToInt()}% · Border ${String.format(java.util.Locale.US, "%.1f", liveSpec.borderWidthDp)} dp",
+                                                "不透明度 ${(liveSpec.surfaceOpacity * 100f).roundToInt()}% · 边宽 ${String.format(java.util.Locale.US, "%.1f", liveSpec.borderWidthDp)} dp",
+                                            ),
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
+                                    }
+                                    FilledTonalIconButton(
+                                        onClick = {},
+                                        enabled = false,
+                                        modifier = Modifier.size(40.dp),
+                                    ) {
+                                        Icon(AeIcons.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
                                     }
                                 }
                             }
@@ -174,353 +230,111 @@ fun GlassSettingsScreen(
                 }
             }
 
-            // 2. 全局开关
-            item {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.extraLarge,
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                ) {
-                    Column(Modifier.padding(AeSpacing.md), verticalArrangement = Arrangement.spacedBy(AeSpacing.sm)) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    localized("Liquid Glass effect", "启用液态玻璃效果"),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    localized(
-                                        "Applies liquid glass to floating docks, sheets, and popups. Low-end devices can turn this off for pure Material performance.",
-                                        "为底部控制坞、歌词及队列抽屉提供晶莹折射质感；低配或省电可随时关闭，秒切纯净 Material。",
-                                    ),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            Switch(
-                                checked = glassEnabled,
-                                onCheckedChange = {
-                                    glassEnabled = it
-                                    preferences.glassEnabled = it
-                                    notifySpecChanged()
-                                },
-                            )
-                        }
-                    }
+            item(key = "glass-toggle") {
+                SettingsGroup(localized("Material Mode", "渲染模式")) {
+                    ToggleRow(
+                        title = localized("Liquid glass surfaces", "启用液态玻璃质感"),
+                        description = localized(
+                            "Applies translucent prism highlights to floating dock and hero cards. Turn off for pure Material.",
+                            "为悬浮底栏与首页主卡提供玻璃折射高光；关闭即可使用纯净 Material。",
+                        ),
+                        checked = glassEnabled,
+                        onChecked = { enabled ->
+                            applySpec(liveSpec.copy(enabled = enabled))
+                        },
+                    )
                 }
             }
 
-            // 3. 材质参数微调
-            item {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.extraLarge,
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                ) {
-                    Column(Modifier.padding(AeSpacing.md), verticalArrangement = Arrangement.spacedBy(AeSpacing.md)) {
-                        Text(
-                            localized("Material Presets", "液态玻璃风格预设"),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Row(
-                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(AeSpacing.xs),
-                        ) {
+            item(key = "glass-presets-sliders") {
+                SettingsGroup(localized("Presets & Surface Parameters", "预设与可见参数")) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScrollBoundary()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = AeSpacing.md, vertical = AeSpacing.sm),
+                        horizontalArrangement = Arrangement.spacedBy(AeSpacing.xs),
+                    ) {
+                        GlassPresets.forEach { preset ->
                             FilterChip(
-                                selected = false,
-                                onClick = {
-                                    clarity = 0.78f
-                                    blurRadius = 24f
-                                    waterFilm = 0.65f
-                                    refraction = 0.70f
-                                    tintStrength = 0.12f
-                                    borderWidth = 1.2f
-                                    shadowElevation = 6f
-                                    preferences.glassClarity = clarity
-                                    preferences.glassBlurRadius = blurRadius
-                                    preferences.glassWaterFilm = waterFilm
-                                    preferences.glassRefractionStrength = refraction
-                                    preferences.glassTintStrength = tintStrength
-                                    preferences.glassBorderWidth = borderWidth
-                                    preferences.glassShadowElevation = shadowElevation
-                                    notifySpecChanged()
-                                },
-                                label = { Text(localized("Fluid Sheen (Default)", "水膜流光 (推荐)")) },
-                            )
-                            FilterChip(
-                                selected = false,
-                                onClick = {
-                                    clarity = 0.58f
-                                    blurRadius = 16f
-                                    waterFilm = 0.30f
-                                    refraction = 0.85f
-                                    tintStrength = 0.05f
-                                    borderWidth = 1.6f
-                                    shadowElevation = 4f
-                                    preferences.glassClarity = clarity
-                                    preferences.glassBlurRadius = blurRadius
-                                    preferences.glassWaterFilm = waterFilm
-                                    preferences.glassRefractionStrength = refraction
-                                    preferences.glassTintStrength = tintStrength
-                                    preferences.glassBorderWidth = borderWidth
-                                    preferences.glassShadowElevation = shadowElevation
-                                    notifySpecChanged()
-                                },
-                                label = { Text(localized("Ice Crystal", "冰晶高透")) },
-                            )
-                            FilterChip(
-                                selected = false,
-                                onClick = {
-                                    clarity = 0.86f
-                                    blurRadius = 36f
-                                    waterFilm = 0.20f
-                                    refraction = 0.35f
-                                    tintStrength = 0.10f
-                                    borderWidth = 0.8f
-                                    shadowElevation = 8f
-                                    preferences.glassClarity = clarity
-                                    preferences.glassBlurRadius = blurRadius
-                                    preferences.glassWaterFilm = waterFilm
-                                    preferences.glassRefractionStrength = refraction
-                                    preferences.glassTintStrength = tintStrength
-                                    preferences.glassBorderWidth = borderWidth
-                                    preferences.glassShadowElevation = shadowElevation
-                                    notifySpecChanged()
-                                },
-                                label = { Text(localized("iOS Frosted", "苹果毛玻璃")) },
-                            )
-                        }
-
-                        Text(
-                            localized("Material Tuning", "玻璃材质参数微调"),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-
-                        // 模糊半径
-                        Column {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(localized("Blur Radius", "模糊半径"), fontWeight = FontWeight.Medium)
-                                Text("${blurRadius.toInt()} dp", color = MaterialTheme.colorScheme.primary)
-                            }
-                            Slider(
-                                value = blurRadius,
-                                onValueChange = {
-                                    blurRadius = it
-                                    preferences.glassBlurRadius = it
-                                    notifySpecChanged()
-                                },
-                                valueRange = 8f..48f,
-                                enabled = glassEnabled,
-                            )
-                        }
-
-                        // 表面清晰度 / 透明度
-                        Column {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(localized("Surface Clarity (Opacity)", "表面透明度与清晰度"), fontWeight = FontWeight.Medium)
-                                Text("${(clarity * 100).toInt()}%", color = MaterialTheme.colorScheme.primary)
-                            }
-                            Slider(
-                                value = clarity,
-                                onValueChange = {
-                                    clarity = it
-                                    preferences.glassClarity = it
-                                    notifySpecChanged()
-                                },
-                                valueRange = 0.50f..0.95f,
-                                enabled = glassEnabled,
-                            )
-                        }
-
-                        // 水膜流动感
-                        Column {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(localized("Water-film Sheen", "水膜流动感 / 漫射微光"), fontWeight = FontWeight.Medium)
-                                Text("${(waterFilm * 100).toInt()}%", color = MaterialTheme.colorScheme.primary)
-                            }
-                            Slider(
-                                value = waterFilm,
-                                onValueChange = {
-                                    waterFilm = it
-                                    preferences.glassWaterFilm = it
-                                    notifySpecChanged()
-                                },
-                                valueRange = 0f..1f,
-                                enabled = glassEnabled,
-                            )
-                        }
-
-                        // 边框反光与折射高光
-                        Column {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(localized("Border Refraction & Highlight", "边框折射反光与高光强度"), fontWeight = FontWeight.Medium)
-                                Text("${(refraction * 100).toInt()}%", color = MaterialTheme.colorScheme.primary)
-                            }
-                            Slider(
-                                value = refraction,
-                                onValueChange = {
-                                    refraction = it
-                                    preferences.glassRefractionStrength = it
-                                    notifySpecChanged()
-                                },
-                                valueRange = 0f..1f,
-                                enabled = glassEnabled,
-                            )
-                        }
-
-                        // 边框微光宽度
-                        Column {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(localized("Border Refraction Width", "边框微光宽度"), fontWeight = FontWeight.Medium)
-                                Text("${String.format(java.util.Locale.US, "%.1f", borderWidth)} dp", color = MaterialTheme.colorScheme.primary)
-                            }
-                            Slider(
-                                value = borderWidth,
-                                onValueChange = {
-                                    borderWidth = it
-                                    preferences.glassBorderWidth = it
-                                    notifySpecChanged()
-                                },
-                                valueRange = 0.5f..3.0f,
-                                enabled = glassEnabled,
-                            )
-                        }
-
-                        // 柔和景深阴影高度
-                        Column {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(localized("Ambient Shadow Elevation", "柔和环境景深阴影"), fontWeight = FontWeight.Medium)
-                                Text("${shadowElevation.toInt()} dp", color = MaterialTheme.colorScheme.primary)
-                            }
-                            Slider(
-                                value = shadowElevation,
-                                onValueChange = {
-                                    shadowElevation = it
-                                    preferences.glassShadowElevation = it
-                                    notifySpecChanged()
-                                },
-                                valueRange = 0f..16f,
-                                enabled = glassEnabled,
-                            )
-                        }
-
-                        // 色调浓度
-                        Column {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(localized("Tint Strength", "色调融合浓度"), fontWeight = FontWeight.Medium)
-                                Text("${(tintStrength * 100).toInt()}%", color = MaterialTheme.colorScheme.primary)
-                            }
-                            Slider(
-                                value = tintStrength,
-                                onValueChange = {
-                                    tintStrength = it
-                                    preferences.glassTintStrength = it
-                                    notifySpecChanged()
-                                },
-                                valueRange = 0f..0.50f,
-                                enabled = glassEnabled,
+                                selected = liveSpec.matchesPreset(preset.spec),
+                                onClick = { applySpec(preset.spec) },
+                                shape = CircleShape,
+                                label = { Text(localized(preset.englishName, preset.chineseName)) },
                             )
                         }
                     }
+                    GroupDivider()
+                    SliderRow(
+                        title = localized("Surface opacity", "表面不透明度"),
+                        description = localized("Slide right for a more solid surface", "向右滑动更实，文字对比更稳"),
+                        value = opacity,
+                        enabled = glassEnabled,
+                        valueLabel = "${(opacity * 100f).roundToInt()}%",
+                        valueRange = AeGlassSpec.MinSurfaceOpacity..AeGlassSpec.MaxSurfaceOpacity,
+                        onValueChange = { applySpec(liveSpec.copy(surfaceOpacity = it)) },
+                    )
+                    GroupDivider()
+                    SliderRow(
+                        title = localized("Water-film sheen", "水膜流光"),
+                        value = waterFilm,
+                        enabled = glassEnabled,
+                        valueLabel = "${(waterFilm * 100f).roundToInt()}%",
+                        onValueChange = { applySpec(liveSpec.copy(waterFilmStrength = it)) },
+                    )
+                    GroupDivider()
+                    SliderRow(
+                        title = localized("Edge specular highlight", "边框折射高光"),
+                        value = refraction,
+                        enabled = glassEnabled,
+                        valueLabel = "${(refraction * 100f).roundToInt()}%",
+                        onValueChange = { applySpec(liveSpec.copy(refractionStrength = it)) },
+                    )
+                    GroupDivider()
+                    SliderRow(
+                        title = localized("Border width", "高光边宽"),
+                        value = borderWidth,
+                        enabled = glassEnabled && refraction > 0f,
+                        description = if (glassEnabled && refraction == 0f) {
+                            localized("Increase the edge highlight to adjust its width.", "调高边框折射高光后可调整边宽。")
+                        } else null,
+                        valueLabel = "${String.format(java.util.Locale.US, "%.1f", borderWidth)} dp",
+                        valueRange = AeGlassSpec.MinBorderWidth..AeGlassSpec.MaxBorderWidth,
+                        onValueChange = { applySpec(liveSpec.copy(borderWidthDp = it)) },
+                    )
+                    GroupDivider()
+                    SliderRow(
+                        title = localized("Lower edge shading", "底缘阴影"),
+                        description = localized("Deepens the lower edge of the glass surface.", "加深玻璃底缘的阴影。"),
+                        value = edgeDepth,
+                        enabled = glassEnabled,
+                        valueLabel = "${(edgeDepth / AeGlassSpec.MaxShadowElevation * 100f).roundToInt()}%",
+                        valueRange = 0f..AeGlassSpec.MaxShadowElevation,
+                        onValueChange = { applySpec(liveSpec.copy(shadowElevationDp = it)) },
+                    )
+                    GroupDivider()
+                    SliderRow(
+                        title = localized("Color tint strength", "色调融合浓度"),
+                        value = tintStrength,
+                        enabled = glassEnabled,
+                        valueLabel = "${(tintStrength * 100f).roundToInt()}%",
+                        valueRange = 0f..AeGlassSpec.MaxTintStrength,
+                        onValueChange = { applySpec(liveSpec.copy(tintStrength = it)) },
+                    )
                 }
             }
 
-            // 4. 水膜色彩底板与背景
-            item {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.extraLarge,
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                ) {
-                    Column(Modifier.padding(AeSpacing.md), verticalArrangement = Arrangement.spacedBy(AeSpacing.md)) {
-                        Text(
-                            localized("Canvas Water-Film Background", "水膜流光色彩底板"),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    localized("Artwork multi-color mesh", "封面多色水膜背景"),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Text(
-                                    localized(
-                                        "Extracts vibrant, muted, and accent tones from artwork to create fluid organic background for glass refraction.",
-                                        "提取封面多重色调构建流光水膜，为液态玻璃提供富有深度的折射底板。",
-                                    ),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            Switch(
-                                checked = artworkBackground,
-                                onCheckedChange = {
-                                    artworkBackground = it
-                                    preferences.artworkBackground = it
-                                    onArtworkBackgroundUpdated(it)
-                                },
-                            )
-                        }
-
-                        if (artworkBackground) {
-                            Column {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(localized("Background color strength", "背景色彩强度"), fontWeight = FontWeight.Medium)
-                                    Text("%", color = MaterialTheme.colorScheme.primary)
-                                }
-                                Slider(
-                                    value = colorStrength,
-                                    onValueChange = {
-                                        colorStrength = it
-                                        preferences.colorStrength = it
-                                        onColorStrengthUpdated(it)
-                                    },
-                                    valueRange = 0f..1f,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 5. 重置默认
-            item {
+            item(key = "glass-reset") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
                 ) {
                     OutlinedButton(
-                        onClick = {
-                            glassEnabled = true
-                            blurRadius = 24f
-                            clarity = 0.78f
-                            tintStrength = 0.12f
-                            waterFilm = 0.55f
-                            refraction = 0.65f
-                            preferences.glassEnabled = true
-                            preferences.glassBlurRadius = 24f
-                            preferences.glassClarity = 0.78f
-                            preferences.glassTintStrength = 0.12f
-                            preferences.glassWaterFilm = 0.55f
-                            preferences.glassRefractionStrength = 0.65f
-                            notifySpecChanged()
-                        },
+                        shape = CircleShape,
+                        onClick = { applySpec(AeGlassSpec.Default) },
                     ) {
-                        Text(localized("Reset to Apple Recommended Preset", "恢复官方推荐预设"))
+                        Text(localized("Reset to default preset", "恢复默认预设"))
                     }
                 }
             }

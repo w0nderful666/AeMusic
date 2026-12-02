@@ -9,11 +9,13 @@ import com.aemusic.provider.netease.NeteaseDiscoveryRepository
 import com.aemusic.provider.netease.OnlinePlaylist
 import com.aemusic.provider.netease.OnlinePlaylistDetail
 import com.aemusic.provider.netease.OnlineToplist
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.Job
 
 data class HomeDiscoveryUiState(
     val categories: List<String> = emptyList(),
@@ -26,16 +28,52 @@ data class HomeDiscoveryUiState(
     val isDailyLoading: Boolean = false,
     val personalFm: List<Track> = emptyList(),
     val isFmLoading: Boolean = false,
+    val requestedPlaylistId: String? = null,
     val selectedPlaylistDetail: OnlinePlaylistDetail? = null,
     val isDetailLoading: Boolean = false,
     val detailError: String? = null,
+    val isRefreshing: Boolean = false,
 )
+
+internal fun beginPlaylistDetailLoad(
+    current: HomeDiscoveryUiState,
+    playlistId: String,
+): HomeDiscoveryUiState {
+    val preserveCurrent = current.selectedPlaylistDetail?.id == playlistId
+    return current.copy(
+        requestedPlaylistId = playlistId,
+        selectedPlaylistDetail = if (preserveCurrent) current.selectedPlaylistDetail else null,
+        isDetailLoading = true,
+        detailError = null,
+    )
+}
+
+internal fun finishPlaylistDetailLoad(
+    current: HomeDiscoveryUiState,
+    playlistId: String,
+    result: ProviderResult<OnlinePlaylistDetail>,
+    failureMessage: String = "加载歌单失败，请检查网络",
+): HomeDiscoveryUiState {
+    if (current.requestedPlaylistId != playlistId) return current
+    return when (result) {
+        is ProviderResult.Success -> current.copy(
+            selectedPlaylistDetail = result.value,
+            isDetailLoading = false,
+            detailError = null,
+        )
+        is ProviderResult.Failure -> current.copy(
+            isDetailLoading = false,
+            detailError = failureMessage,
+        )
+    }
+}
 
 class HomeViewModel(
     private val discoveryRepository: NeteaseDiscoveryRepository,
 ) : ViewModel() {
     private var playlistsJob: Job? = null
     private var detailJob: Job? = null
+    private var refreshJob: Job? = null
 
     private val _discoveryState = MutableStateFlow(HomeDiscoveryUiState(categories = discoveryRepository.categories))
     val discoveryState: StateFlow<HomeDiscoveryUiState> = _discoveryState.asStateFlow()
@@ -123,34 +161,66 @@ class HomeViewModel(
         }
     }
 
-    fun openPlaylist(playlistId: String, forceRefresh: Boolean = false) {
-        detailJob?.cancel()
-        detailJob = viewModelScope.launch {
-            _discoveryState.value = _discoveryState.value.copy(
-                isDetailLoading = true,
-                detailError = null,
-                selectedPlaylistDetail = null,
-            )
-            when (val res = discoveryRepository.fetchPlaylistDetail(playlistId, forceRefresh)) {
-                is ProviderResult.Success -> {
-                    _discoveryState.value = _discoveryState.value.copy(
-                        selectedPlaylistDetail = res.value,
-                        isDetailLoading = false,
-                    )
+    fun refreshDiscovery() {
+        refreshJob?.cancel()
+        val category = _discoveryState.value.selectedCategory
+        refreshJob = viewModelScope.launch {
+            _discoveryState.value = _discoveryState.value.copy(isRefreshing = true)
+            try {
+                coroutineScope {
+                    val dailyDeferred = async { discoveryRepository.fetchDailyRecommendations(forceRefresh = true) }
+                    val toplistsDeferred = async { discoveryRepository.fetchToplists(forceRefresh = true) }
+                    val playlistsDeferred = async { discoveryRepository.fetchPlaylists(category = category, limit = 20, forceRefresh = true) }
+                    val dailyRes = dailyDeferred.await()
+                    val toplistsRes = toplistsDeferred.await()
+                    val playlistsRes = playlistsDeferred.await()
+                    var updated = _discoveryState.value
+                    if (dailyRes is ProviderResult.Success) {
+                        updated = updated.copy(dailyRecommendations = dailyRes.value)
+                    }
+                    if (toplistsRes is ProviderResult.Success) {
+                        updated = updated.copy(toplists = toplistsRes.value)
+                    }
+                    if (playlistsRes is ProviderResult.Success && updated.selectedCategory == category) {
+                        updated = updated.copy(playlists = playlistsRes.value)
+                    }
+                    _discoveryState.value = updated
                 }
-                is ProviderResult.Failure -> {
-                    _discoveryState.value = _discoveryState.value.copy(
-                        isDetailLoading = false,
-                        detailError = "加载歌单失败，请检查网络",
-                    )
-                }
+            } finally {
+                _discoveryState.value = _discoveryState.value.copy(isRefreshing = false)
             }
         }
+    }
+
+    fun openPlaylist(playlistId: String, forceRefresh: Boolean = false) {
+        detailJob?.cancel()
+        if (!forceRefresh) {
+            discoveryRepository.peekPlaylistDetail(playlistId)?.let { cached ->
+                _discoveryState.value = _discoveryState.value.copy(
+                    requestedPlaylistId = playlistId,
+                    selectedPlaylistDetail = cached,
+                    isDetailLoading = false,
+                    detailError = null,
+                )
+                return
+            }
+        }
+        _discoveryState.value = beginPlaylistDetailLoad(_discoveryState.value, playlistId)
+        detailJob = viewModelScope.launch {
+            val res = discoveryRepository.fetchPlaylistDetail(playlistId, forceRefresh)
+            _discoveryState.value = finishPlaylistDetailLoad(_discoveryState.value, playlistId, res)
+        }
+    }
+
+    fun retryPlaylistDetail() {
+        val id = _discoveryState.value.requestedPlaylistId ?: _discoveryState.value.selectedPlaylistDetail?.id ?: return
+        openPlaylist(id, forceRefresh = true)
     }
 
     fun closePlaylistDetail() {
         detailJob?.cancel()
         _discoveryState.value = _discoveryState.value.copy(
+            requestedPlaylistId = null,
             selectedPlaylistDetail = null,
             isDetailLoading = false,
             detailError = null,
@@ -160,6 +230,7 @@ class HomeViewModel(
     fun showExternalPlaylist(detail: OnlinePlaylistDetail) {
         detailJob?.cancel()
         _discoveryState.value = _discoveryState.value.copy(
+            requestedPlaylistId = detail.id,
             selectedPlaylistDetail = detail,
             isDetailLoading = false,
             detailError = null,

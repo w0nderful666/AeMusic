@@ -1,27 +1,35 @@
 package com.aemusic.provider
 
+internal enum class AudioStreamKind { Aac, Lossless, Dolby, Other }
+
 internal data class StreamCandidate(
     val urls: List<String>,
     val bitrate: Long?,
     val mimeType: String?,
     val codec: String?,
-    val lossless: Boolean = false,
+    val kind: AudioStreamKind = AudioStreamKind.Other,
     val label: String? = null,
-)
+    val audioId: Int? = null,
+) {
+    val lossless: Boolean get() = kind == AudioStreamKind.Lossless
+}
 
 internal fun orderStreamCandidates(
     candidates: List<StreamCandidate>,
     quality: StreamQuality,
 ): List<StreamCandidate> {
-    val compatible = compareByDescending<StreamCandidate> { candidate ->
-        candidate.codec?.contains("mp4a", ignoreCase = true) == true ||
-            candidate.mimeType?.contains("audio/mp4", ignoreCase = true) == true
+    // MP4 is a container shared by AAC, FLAC and Dolby. It cannot establish decoder compatibility.
+    val compatible = compareBy<StreamCandidate> { candidate ->
+        when (candidate.kind) {
+            AudioStreamKind.Aac -> 0
+            AudioStreamKind.Other -> 1
+            AudioStreamKind.Dolby -> 2
+            AudioStreamKind.Lossless -> 3
+        }
     }
     return when (quality) {
         StreamQuality.Standard -> candidates.sortedWith(
-            compareBy<StreamCandidate> { it.lossless }
-                .thenBy { it.bitrate ?: Long.MAX_VALUE }
-                .then(compatible),
+            compatible.thenBy { it.bitrate ?: Long.MAX_VALUE },
         )
         StreamQuality.Auto, StreamQuality.High -> candidates.sortedWith(
             compatible.thenByDescending { it.bitrate ?: 0L },

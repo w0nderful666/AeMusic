@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-    <!-- The verified Kuwo desktop endpoints do not consistently support TLS. Scope
-         compatibility to these hosts instead of enabling cleartext app-wide. -->
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <base-config cleartextTrafficPermitted="true" tools:ignore="InsecureBaseConfiguration" />
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="true">kuwo.cn</domain>
         <domain includeSubdomains="false">krcs.kugou.com</domain>

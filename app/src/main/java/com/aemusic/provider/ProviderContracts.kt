@@ -16,6 +16,9 @@ data class ResolvedStream(
     val mimeType: String? = null,
     val codec: String? = null,
     val qualityLabel: String? = null,
+    val cacheKey: String? = null,
+    val cacheFallbackReason: ProviderFailure? = null,
+    val physicalCacheKey: String? = null,
 )
 
 sealed interface ProviderFailure {
@@ -28,7 +31,7 @@ sealed interface ProviderFailure {
 }
 
 sealed interface ProviderResult<out T> {
-    data class Success<T>(val value: T) : ProviderResult<T>
+    data class Success<T>(val value: T, val isPartial: Boolean = false) : ProviderResult<T>
     data class Failure(val reason: ProviderFailure) : ProviderResult<Nothing>
 }
 
@@ -41,17 +44,43 @@ interface LoginProvider : MusicProvider {
     suspend fun validate(cookie: String): ProviderResult<String>
 }
 
-class ProviderRegistry(providers: List<MusicProvider>) {
+class ProviderRegistry(
+    providers: List<MusicProvider>,
+    private val extraProviders: () -> List<MusicProvider> = { emptyList() },
+) {
     private val byId = providers.associateBy { it.descriptor.id }
-    val searchable = providers.filterIsInstance<SearchProvider>()
-    fun stream(id: MusicSourceId) = byId[id] as? StreamProvider
+    private fun currentProviders() = byId + extraProviders()
+        .filterNot { it.descriptor.id in byId }
+        .associateBy { it.descriptor.id }
+    val searchable: List<SearchProvider>
+        get() = currentProviders().values.filterIsInstance<SearchProvider>().filter { it.descriptor.capabilities.search }
+    fun stream(id: MusicSourceId) = (currentProviders()[id] as? StreamProvider)?.takeIf { it.descriptor.capabilities.streaming }
     fun login(id: MusicSourceId) = byId[id] as? LoginProvider
 }
 
-class PlaybackResolver(private val registry: ProviderRegistry) {
-    suspend fun resolve(reference: PlaybackReference, quality: StreamQuality = StreamQuality.Auto): ProviderResult<ResolvedStream> = when (reference) {
+class PlaybackResolver(
+    private val registry: ProviderRegistry,
+    private val offlineStream: suspend (PlaybackReference) -> ResolvedStream? = { null },
+) {
+    suspend fun resolve(
+        reference: PlaybackReference,
+        quality: StreamQuality = StreamQuality.Auto,
+        preferCached: Boolean = true,
+    ): ProviderResult<ResolvedStream> = when (reference) {
         is PlaybackReference.Local -> ProviderResult.Success(ResolvedStream(reference.contentUri))
-        is PlaybackReference.Provider -> registry.stream(reference.sourceId)?.resolve(reference, quality)
-            ?: ProviderResult.Failure(ProviderFailure.Unavailable("Source does not support playback"))
+        is PlaybackReference.Provider -> {
+            // The quality preference describes the next network request. Only an explicit
+            // change of rendition should put that request ahead of already complete audio.
+            val cached = if (preferCached) offlineStream(reference) else null
+            if (cached != null) ProviderResult.Success(cached) else {
+                val online = registry.stream(reference.sourceId)?.resolve(reference, quality)
+                    ?: ProviderResult.Failure(ProviderFailure.Unavailable("Source does not support playback"))
+                if (online is ProviderResult.Failure) {
+                    offlineStream(reference)?.let {
+                        ProviderResult.Success(it.copy(cacheFallbackReason = online.reason))
+                    } ?: online
+                } else online
+            }
+        }
     }
 }

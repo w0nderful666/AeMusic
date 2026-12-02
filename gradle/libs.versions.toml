@@ -1,10 +1,8 @@
 [versions]
-# Newer AGP artifacts could not be downloaded reliably from Google Maven.
-#noinspection AndroidGradlePluginVersion
-agp = "9.3.1"
+# 9.3.3 includes JDK 17 lint and Windows R8 fixes from the 9.3 patch releases.
+agp = "9.3.3"
 kotlin = "2.4.20"
 compose-bom = "2026.09.00"
-#noinspection GradleDependency
 activity-compose = "1.12.4"
 lifecycle = "2.11.0"
 navigation3 = "1.1.7"
@@ -14,8 +12,6 @@ media3 = "1.11.1"
 room3 = "3.0.3"
 ksp = "2.3.10"
 palette = "1.0.0"
-# 5.3.2 is cached in the reproducible WSL toolchain; update with the next dependency train.
-#noinspection NewerVersionAvailable
 okhttp = "5.3.2"
 serialization = "1.11.0"
 coil = "3.6.2"

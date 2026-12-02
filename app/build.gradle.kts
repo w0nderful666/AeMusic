@@ -18,8 +18,8 @@ android {
         applicationId = "com.aemusic.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 3
-        versionName = "0.1.0-preview"
+        versionCode = 31
+        versionName = "0.3.3"
         manifestPlaceholders["appLabel"] = "AeMusic"
     }
 
@@ -40,7 +40,6 @@ android {
         create("internal") {
             initWith(getByName("release"))
             applicationIdSuffix = ".internal"
-            versionNameSuffix = "-internal"
             signingConfig = signingConfigs.getByName("debug")
             manifestPlaceholders["appLabel"] = "AeMusic Internal"
         }
@@ -53,13 +52,29 @@ android {
 
     buildFeatures {
         compose = true
-        buildConfig = false
+        buildConfig = true
     }
 
     lint {
+        lintConfig = file("lint.xml")
         abortOnError = true
         checkReleaseBuilds = true
         warningsAsErrors = true
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        variant.outputs.forEach { output ->
+            output.outputFileName.set(
+                output.versionName.map { name ->
+                    when (variant.buildType) {
+                        "internal" -> "AeMusic-v${name}-internal.apk"
+                        else -> "AeMusic-v${name}.apk"
+                    }
+                },
+            )
+        }
     }
 }
 

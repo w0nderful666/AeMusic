@@ -2,6 +2,7 @@ package com.aemusic.core.backup
 
 import com.aemusic.core.data.TrackedPlaylist
 import com.aemusic.core.database.*
+import com.aemusic.feature.player.LyricsAppearance
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -13,6 +14,37 @@ class SettingsBackupBundleTest {
         prettyPrint = true
         ignoreUnknownKeys = true
         encodeDefaults = true
+    }
+
+    @Test
+    fun oldBackups_leaveNewOptionalSettingsUnspecified() {
+        val bundle = decodeSettingsBackup("""{"formatVersion":1,"preferences":{}}""")
+        assertEquals("GRADIENT", bundle.preferences.artworkBackdropStyle)
+        assertEquals("GRADIENT", bundle.preferences.appArtworkBackdropStyle)
+        assertEquals("BALANCED", bundle.preferences.artworkColorStrategy)
+        assertEquals(50, bundle.preferences.queueDisplayPageSize)
+        assertEquals(null, bundle.lyricsAppearance)
+        assertEquals(null, bundle.customSourcesJson)
+        assertEquals(null, bundle.sourceSubscriptionUrl)
+    }
+
+    @Test
+    fun newSettings_roundTripWithoutEmbeddingServiceTokens() {
+        val bundle = SettingsBackupBundle(
+            preferences = UiPreferencesBackup(artworkBackdropStyle = "EDGE", appArtworkBackdropStyle = "GLOW", artworkColorStrategy = "MUTED", queueDisplayPageSize = 25),
+            lyricsAppearance = LyricsAppearance(fontSizeSp = 32f, weight = 700, colorMode = "Ivory", centered = false),
+            customSourcesJson = """{"schemaVersion":1,"sources":[]}""",
+            sourceSubscriptionUrl = "http://192.168.1.3:8080/manifest.json",
+        )
+        val decoded = decodeSettingsBackup(json.encodeToString(bundle))
+        assertEquals(bundle.preferences, decoded.preferences)
+        assertEquals(25, decoded.preferences.queueDisplayPageSize)
+        assertEquals(bundle.lyricsAppearance, decoded.lyricsAppearance)
+        assertEquals(bundle.customSourcesJson, decoded.customSourcesJson)
+        assertEquals(bundle.sourceSubscriptionUrl, decoded.sourceSubscriptionUrl)
+
+        val unlimited = decodeSettingsBackup(json.encodeToString(SettingsBackupBundle(preferences = UiPreferencesBackup(queueDisplayPageSize = 0))))
+        assertEquals(0, unlimited.preferences.queueDisplayPageSize)
     }
 
     @Test

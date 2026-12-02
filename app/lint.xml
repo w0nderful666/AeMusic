@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- Keep upgrade notices visible without making a pinned, verified build fail
+         whenever an external dependency publishes a release. Correctness,
+         security and API-compatibility checks retain their normal severities. -->
+    <issue id="AndroidGradlePluginVersion" severity="informational" />
+    <issue id="GradleDependency" severity="informational" />
+    <issue id="NewerVersionAvailable" severity="informational" />
+</lint>

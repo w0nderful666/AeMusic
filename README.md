@@ -1,20 +1,20 @@
-# AeMusic (吟光音乐) — Preview
+# AeMusic (吟光音乐)
 
 <p align="center">
-  <strong>A modern Android music player built with Jetpack Compose, Material 3, Media3, and customizable Liquid Glass visual effects.</strong>
+  <strong>An Android music player built with Jetpack Compose, Material 3, Media3, and customizable Liquid Glass visual effects.</strong>
 </p>
 
 <p align="center">
-  <a href="README.zh-CN.md">简体中文</a>
+  English · <a href="README.zh-CN.md">简体中文</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v0.1.0--preview-blue.svg" alt="Release" />
+  <img src="https://img.shields.io/badge/Android-v0.3.3-blue.svg" alt="Android Version" />
   <img src="https://img.shields.io/badge/Platform-Android%208.0%2B-green.svg" alt="Platform" />
-  <img src="https://img.shields.io/badge/Language-Kotlin%202.x-purple.svg" alt="Kotlin" />
+  <img src="https://img.shields.io/badge/Language-Kotlin%202.x-purple.svg" alt="Languages" />
   <img src="https://img.shields.io/badge/UI-Jetpack%20Compose-blue.svg" alt="Jetpack Compose" />
   <img src="https://img.shields.io/badge/Core-Media3%20ExoPlayer-orange.svg" alt="Media3" />
-  <img src="https://img.shields.io/badge/Security-Android%20Keystore%20Encrypted-red.svg" alt="Security" />
+  <img src="https://img.shields.io/badge/Security-Android%20Keystore%20AES--GCM-red.svg" alt="Security" />
   <img src="https://img.shields.io/badge/License-Apache%202.0-lightgrey.svg" alt="License" />
 </p>
 
@@ -23,150 +23,119 @@
 > [!IMPORTANT]
 > **Project status**
 >
-> AeMusic is currently in its **initial public preview / beta stage**. This release is intended for architecture validation, UI/interaction experimentation, and open-source community feedback. Behavior may vary across Android versions, devices, and vendor ROMs. Experimental third-party integrations may change or stop working without notice.
+> AeMusic `v0.3.3` is an actively developed open-source preview. Behavior may vary across Android versions, devices, and OEM ROMs, and experimental third-party provider compatibility may change without notice.
 
-## 🌟 Features
+## 🌟 Key Features
 
-### 🎨 Material 3 and Liquid Glass
-- **Modern Android UI** built with Jetpack Compose and Material 3.
-- **Experimental Liquid Glass styling** with dynamic highlights, blur/refraction-like effects, and soft shadows.
-- **Dynamic Canvas** that derives background palettes from the current artwork and adapts to light, dark, and OLED-oriented themes.
-- **Motion-focused interactions** using Compose animations and spring transitions throughout the player, playlists, and bottom dock.
+### 🎨 Material 3, Liquid Glass & Smooth Motion
+- **Material 3 / Jetpack Compose UI** with adaptive light, dark, and pure black OLED themes plus artwork-derived dynamic color palettes.
+- **Customizable Liquid Glass Effects**: switch between clean Material surfaces and experimental glass highlights, blur, refraction, border sheen, and soft shadows.
+- **Consistent Rotating CD Mode**: optional 2D Skia spindle-centered CD turntable synchronized between the Now Playing screen and bottom dock, keeping circular predictive-back transitions intact across Android API levels.
+- **Safe Interaction Guards & Artwork Tools**: transition touch guards prevent accidental bleed-through taps during predictive back gestures; secondary confirmation prevents accidental un-favoriting; optional long-press full-screen artwork preview & gallery save (`Pictures/AeMusic`) and multi-source cover replacement.
 
-### 🎵 Local playback and experimental multi-source support
-- **Local playback** for common audio formats supported by Android / Media3, with media-library scanning.
-- **Experimental third-party providers**:
-  - **Bilibili**: experimental search, favorites import, and playable media-stream resolution. Availability and quality depend on the platform response, account state, and region.
-  - **NetEase Cloud Music**: account credential integration, selected playlist/recommendation features, and playable stream resolution. Availability and quality depend on account permissions and platform behavior.
-  - **Kuwo Music**: experimental search and playable URL resolution.
-- **Cross-source queueing** for mixing local and online entries in one playback queue.
+### 🎵 Local Library & Experimental Multi-Source Playback
+- **Local Audio Playback**: MediaStore scanning and Media3 playback across common formats, plus **WebDAV** and **Navidrome / Subsonic** personal cloud libraries.
+- **Experimental Third-Party Providers**:
+  - **NetEase Cloud Music**: account credential login, curated playlists, daily recommendations, and playable stream resolution.
+  - **Bilibili**: music-partition discovery, multi-part (`#p=`) caching isolation, `qn=127`/`64` quality selection, real `deadline=` expiry parsing, and CDN mirror ordering.
+  - **QQ Music & Migu Music**: cross-source search, synchronized lyrics, and quality-aware stream resolution.
+- **Fast Progressive Source Switching & Cover Protection**:
+  - First-available candidate racing delivers playable matches rapidly instead of waiting on slow peers.
+  - Automatic detection flags suspected **Cover / Live / Remix / Instrumental / Sped-Up / Artist or Duration Mismatch** candidates and requires secondary confirmation in the source picker before switching.
 
 > [!CAUTION]
-> Third-party providers are compatibility and technical-research features. They are not official clients or official SDK integrations for the corresponding services. Users are responsible for complying with applicable law and the relevant service terms, copyright rules, and account policies.
+> Third-party providers are compatibility and technical research integrations, not official clients or official SDKs. Users are solely responsible for complying with applicable laws, platform terms of service, and copyright rules.
 
-### 📜 Synchronized lyrics
-- Retrieves available lyrics from sources such as NetEase Cloud Music and LRCLIB.
-- Supports matching, line highlighting, scrolling, and tap-to-seek behavior.
+### 🔊 Audio Quality, Cache & Loudness Normalization
+- **Cache-First Offline Playback**: unified private Media3 cache (64 MiB – 16 GiB) serves completely cached tracks directly from disk even offline, pins prior cached renditions safely while switching quality, and separates Bilibili part keys and private cloud account scopes.
+- **ReplayGain / R128 + Dynamic PCM16 Equalizer**: reads ID3 `TXXX`, FLAC/Vorbis, Opus `R128_*`, and M4A loudness tags when present and falls back to stereo-symmetric RMS equalization with soft-knee peak limiting for untagged streams.
+- **Night Mode & Sleep Timer**: per-app −80 to 0 dB gain attenuation with 0.1 dB precision plus customizable sleep timers (pause, finish current track, or stop service).
 
-### ☁️ Private cloud and self-hosted media
-- **WebDAV** connectivity for supported personal storage and synchronization scenarios.
-- **Navidrome / Subsonic-compatible services** for servers you operate or are authorized to access.
+### ✂️ Discovery, Library Queue, Trims & Seamless Backups
+- **Merged Offline Library & Live Library Queue**: **Local & Cached** (`system:offline_library`) merges scanned device audio with completely cached online tracks (`All` / `Local` / `Cached` filters & per-playlist sorting), while the lower Library section mirrors the active **Playback Queue** with swipe-to-remove (+ inline Undo) and drag-to-reorder handles.
+- **Queue Display**: configurable windows of 25, 50 (default), 100, or all tracks in the Library and player queues. Locate the current track and load more in either direction.
+- **Discovery & Playlist Customization**: Toplists and Playlist Square sort frequently visited cards first, expand into inline 3-column grids, support long-press & top-right editing (custom names, one-tap "Use first song cover", Library pinning, and copy to local editable playlist), and expand Home Quick Shortcuts up to `9` slots with 5-track caps and direct `"All N"` Library links.
+- **Per-Track Intro/Outro Trim**: set custom start/end playback bounds with preview seek controls via long-press context menus or Player **More** options (without altering the main Now Playing layout), including Repeat-One trimmed looping and dedicated Settings overview.
+- **Smart Merge & Seamless Zero-Secret Backup**: merges duplicate sources with local-first playback and combined play counts, and exports/imports full zero-secret device-migration backups (`.json` files via SAF or full WebDAV sync covering play history, audio listening prefs, lyric offsets, trims, playlist metadata, search prefs, and `PortableTrackId` keys).
 
-### 🔐 Security and privacy
-- **Encrypted local credential storage**: persisted provider cookies/tokens and supported cloud-service passwords are encrypted using AES-GCM with a non-exportable key managed by Android Keystore. Actual hardware-backed protection depends on the device and Android implementation.
-- **No AeMusic relay backend**: the project does not operate a media proxy, media relay, or credential-collection server. User-initiated login, sync, search, and playback requests are made directly to the corresponding service or user-configured server.
-- **Local playback cache**: Media3 may keep size-limited temporary media cache files inside the app's local cache directory to improve playback continuity. This is not server-side media hosting operated by the AeMusic maintainers.
+### 🔐 Security & Privacy
+- **Encrypted Credential Storage**: saved provider cookies/tokens and cloud passwords use AES-GCM keys managed by Android Keystore where supported.
+- **No Maintainer Relay**: AeMusic operates no central proxy or credential server; network requests go directly to user-configured services or compatible endpoints.
 
 ---
 
 ## 🏗️ Architecture
 
-AeMusic currently uses a single `:app` module organized by feature and infrastructure responsibility:
-
 ```text
 app/src/main/java/com/aemusic/
-├── app/                   # Application / AppContainer and app-level wiring
+├── app/                   # Application & AppContainer wiring
 ├── core/
-│   ├── backup/            # Settings backup
-│   ├── cloud/             # WebDAV / Navidrome integrations
-│   ├── data/              # Repositories and stores
+│   ├── backup/            # JSON backup export, preview & restore
+│   ├── cloud/             # WebDAV & Navidrome/Subsonic clients
+│   ├── data/              # TrackOrganizationStore, PortableTrackIdentity, Deduplication
 │   ├── database/          # Room entities, DAOs, migrations
-│   ├── diagnostics/       # Diagnostic events and logging helpers
+│   ├── diagnostics/       # Runtime diagnostics
 │   ├── model/             # Domain models
-│   └── network/           # OkHttp access and media probing
-├── design/                # Compose components, visual effects, icons, theme
+│   └── network/           # OkHttp & audio tag / ReplayGain parsers
+├── design/                # Compose UI components, Liquid Glass, icons & theme
 ├── feature/               # home / library / player / playlist / search / settings / shell
-├── playback/              # Media3 service, PlaybackConnection, cache preferences
-└── provider/
-    ├── account/           # ProviderCredentialStore (Android Keystore + AES-GCM)
-    ├── bilibili/          # Bilibili provider
-    ├── kuwo/              # Kuwo provider
-    ├── lyrics/            # Multi-source lyric aggregation
-    └── netease/           # NetEase provider
+├── playback/              # Media3 service, PlaybackConnection, Loudness/Cache
+└── provider/              # Unified contracts, NetEase, Bilibili, QQ, Migu, Kuwo, Lyrics
 ```
-
-Provider contracts live in `provider/ProviderContracts.kt`, including:
-
-- `MusicProvider`
-- `SearchProvider`
-- `StreamProvider`
-- `LoginProvider`
-- `ProviderRegistry`
-- `PlaybackResolver`
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for implementation and contribution details.
 
 ---
 
-## 🚀 Building
+## 🚀 Building & Testing
 
 ### Requirements
 - **JDK:** 17 or newer
-- **Android SDK:** compileSdk / targetSdk 37, minSdk 26
-- **Gradle:** use the included Gradle Wrapper
+- **Android SDK:** `compileSdk` / `targetSdk` 37, `minSdk` 26
 
-### Local builds
+### Commands
 
 ```bash
 git clone https://github.com/w0nderful666/AeMusic.git
 cd AeMusic
 
-# Unit tests
-./gradlew testDebugUnitTest
+# Android unit tests & strict Lint (warnings treated as errors)
+./gradlew testDebugUnitTest lintDebug
 
-# Development build
+# Android APKs
 ./gradlew assembleDebug
-
-# Release-like preview build:
-# R8 minification + optimization + resource shrinking + debug signing
 ./gradlew assembleInternal
 ```
 
-Typical output paths:
+Typical Android build outputs:
+- Debug APK: `app/build/outputs/apk/debug/AeMusic-v0.3.3-debug.apk`
+- R8 Internal APK: `app/build/outputs/apk/internal/AeMusic-v0.3.3-internal.apk`
 
-- Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
-- R8 Internal APK: `app/build/outputs/apk/internal/app-internal.apk`
-
-### GitHub Actions builds
-
-Every push to `main`, every pull request targeting `main`, and manual workflow dispatch builds two APK variants:
-
-| Variant | R8 / minification | Resource shrinking | Signing | Intended use |
-| --- | --- | --- | --- | --- |
-| Debug | No | No | Android debug key | Development and diagnostics |
-| Internal | **Yes** | **Yes** | Android debug key | Performance testing and preview distribution |
-
-The Internal variant inherits the Release build configuration, including `proguard-android-optimize.txt`, but uses a debug signing key so the public repository does not need a production signing secret.
+### GitHub Actions CI
+Every push to `main`, pull request targeting `main`, or manual dispatch runs:
+- **`verify`**: Android `testDebugUnitTest` and `lintDebug`
+- **`build`**: `assembleDebug` and `assembleInternal` (R8 + resource shrinking with debug signing)
 
 > [!NOTE]
-> This repository does not contain production signing keys. If you publish your own production release, generate and protect your own release signing key and never commit it to the repository.
+> No private production keystore is stored in this repository. Anyone publishing a production release must supply and safeguard their own release signing key outside version control.
 
 ---
 
-## 🤝 Contributing
+## 🤝 Contributing & Security
 
-Issues and pull requests are welcome. Before adding or modifying a third-party provider, read [CONTRIBUTING.md](CONTRIBUTING.md) for provider contracts, credential-handling requirements, and integration boundaries.
-
-For vulnerabilities that may affect credentials, account security, or remote content loading, read [SECURITY.md](SECURITY.md) first. Do not paste real cookies, tokens, passwords, or exploitable secrets into a public issue.
+Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before adding or modifying providers or version metadata, and review [SECURITY.md](SECURITY.md) before reporting security findings (never share real cookies, passwords, or private tokens in public issues).
 
 ---
 
-## ⚠️ Legal disclaimer
+## ⚠️ Legal Disclaimer
 
-Please read the full [DISCLAIMER.md](DISCLAIMER.md) before building, using, modifying, or distributing AeMusic.
-
-In short:
-
-1. **Independent project:** AeMusic is not affiliated with, authorized by, sponsored by, or endorsed by NetEase, Bilibili, Kuwo, or other third-party service providers.
-2. **Third-party rights remain with their owners:** audio, video, lyrics, artwork, metadata, trademarks, and account entitlements remain subject to their respective rights holders and service providers.
-3. **No maintainer-operated media relay:** AeMusic maintainers do not operate a third-party media proxy or relay. The client may use temporary on-device playback caching.
-4. **Third-party service rules still apply:** experimental providers may rely on web/client-facing endpoints or compatibility implementations and may change, become restricted, or stop working.
-5. **Rights notices:** rights holders or platform operators may use the repository's available contact/security channels to identify specific repository materials they believe require review.
+Please read [DISCLAIMER.md](DISCLAIMER.md) before building, using, modifying, or distributing AeMusic:
+1. AeMusic is an independent open-source project unaffiliated with NetEase, Bilibili, Tencent/QQ Music, Migu, Kuwo, or other third-party platforms.
+2. Audio, video, lyrics, artwork, trademarks, and account entitlements remain the property of their respective rights holders.
+3. Maintainers do not operate a media proxy or redistribution backend.
+4. Compatibility providers rely on public/client endpoints that may change or cease working.
+5. Rights holders may contact maintainers through repository channels for review of any specific material.
 
 ---
 
 ## 📄 License
 
-AeMusic-owned source code is provided under the [Apache License 2.0](LICENSE). Subject to that license and applicable law, the code may be used, modified, and redistributed, including in commercial contexts.
-
-Apache-2.0 does **not** grant rights to third-party music, video, lyrics, artwork, trademarks, account entitlements, APIs, or services. Third-party libraries and materials remain subject to their own licenses, terms, and rights notices.
+AeMusic-owned source code is licensed under the [Apache License 2.0](LICENSE). Apache-2.0 grants no license to third-party media, APIs, trademarks, or services.
